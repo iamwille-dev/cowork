@@ -111,6 +111,15 @@ jobs:
             echo "Image published. Coolify deployment is disabled until the deployment settings are configured." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          # Docker-image applications retain their selected immutable tag on redeploy.
+          # Select the tested image before requesting a replacement container.
+          curl --fail-with-body --silent --show-error --max-time 30 \
+            --request PATCH \
+            --header "Authorization: Bearer $COOLIFY_DEPLOY_TOKEN" \
+            --header 'Content-Type: application/json' \
+            --data "$(jq -nc --arg tag "$GITHUB_SHA" '{docker_registry_image_tag: $tag}')" \
+            "${COOLIFY_API_URL%/}/applications/$COOLIFY_APP_UUID" > "$RUNNER_TEMP/cowork-image-selection.json"
+          jq -e --arg uuid "$COOLIFY_APP_UUID" '.uuid == $uuid' "$RUNNER_TEMP/cowork-image-selection.json" > /dev/null
           curl --fail-with-body --silent --show-error --max-time 30 \
             --request POST \
             --header "Authorization: Bearer $COOLIFY_DEPLOY_TOKEN" \
