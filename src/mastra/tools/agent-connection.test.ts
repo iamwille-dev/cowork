@@ -48,13 +48,21 @@ test('discovers MCP tools and permits calls only for the selected agent’s gran
       result = body.params?.cursor ? { tools: [
         { name: 'github_list_commits', inputSchema: commitsSchema, annotations: { readOnlyHint: true } },
         { name: 'github_publish_release', inputSchema: connectionSchema, annotations: { readOnlyHint: false } },
+        { name: 'instagram_list_posts', inputSchema: connectionSchema, annotations: { readOnlyHint: true } },
+        { name: 'facebook_list_posts', inputSchema: connectionSchema, annotations: { readOnlyHint: true } },
       ] } : { tools: [{ name: 'gmail_search', inputSchema: connectionSchema }], nextCursor: 'next' };
     } else if (body.method === 'tools/call') {
       calls.push(body.params);
-      const structuredContent = body.params.name === 'list_connections'
-        ? { connections: [{ id: 'granted', kind: 'github' }, { id: 'other', kind: 'github' }, { id: 'mail', kind: 'gmail' }] }
-        : { data: [{ sha: 'abc123', commit: { message: 'Fix latest deployment' } }] };
-      result = { content: [], structuredContent };
+      if (body.params.name === 'list_connections') {
+        result = { content: [], structuredContent: { connections: [
+          { id: 'granted', kind: 'github' }, { id: 'other', kind: 'github' }, { id: 'mail', kind: 'gmail' },
+          { id: 'ig', kind: 'instagram', label: '@example' }, { id: 'fb', kind: 'facebook', label: 'Example Page' },
+        ] } };
+      } else if (body.params.name === 'instagram_list_posts') {
+        result = { isError: true, content: [{ type: 'text', text: 'SOCIAL_REAUTH_REQUIRED' }] };
+      } else {
+        result = { content: [], structuredContent: { data: [{ sha: 'abc123', commit: { message: 'Fix latest deployment' } }] } };
+      }
     }
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }));
   });
@@ -119,4 +127,15 @@ test('discovers MCP tools and permits calls only for the selected agent’s gran
     detail: 'Agent Connections tools are paused for this workspace. The workspace owner can enable connected tools in Settings.',
   });
   assert.equal(calls.length, 3);
+
+  const legacy = await agentConnection({ ...context, AgentConnectionIDs: undefined });
+  assert.deepEqual(Object.keys(legacy.tools.agentConnection).sort(), ['github_list_commits', 'list_connections']);
+  const social = await agentConnection({ ...context, AgentConnectionIDs: ['ig'] });
+  assert.deepEqual(Object.keys(social.tools.agentConnection).sort(), ['instagram_list_posts', 'list_connections']);
+  assert.deepEqual(await social.tools.agentConnection.list_connections.execute?.({}), {
+    connections: [{ id: 'ig', kind: 'instagram', label: '@example', tools: ['instagram_list_posts'] }],
+  });
+  assert.deepEqual(await social.tools.agentConnection.instagram_list_posts.execute?.({ connection_id: 'ig' }), {
+    error: 'Ask the workspace owner to reconnect this account and grant read access in Agent Connections.',
+  });
 });

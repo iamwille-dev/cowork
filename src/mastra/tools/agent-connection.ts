@@ -1,12 +1,12 @@
 import { createTool } from '@mastra/core/tools';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolResultSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { jsonSchema } from 'ai';
 import { z } from 'zod';
 
 const connectionList = z.object({ connections: z.array(z.object({
-  id: z.string(), kind: z.string(), login: z.string().optional(), email: z.string().optional(),
+  id: z.string(), kind: z.string(), label: z.string().optional(), login: z.string().optional(), email: z.string().optional(),
   host: z.string().optional(), port: z.number().optional(), user: z.string().optional(),
 })).nullable() });
 
@@ -76,7 +76,8 @@ export async function agentConnection({
     }
   }
 
-  const granted = (catalog?.connections ?? []).filter(({ id }) => !allowed || allowed.has(id));
+  const granted = (catalog?.connections ?? []).filter(({ id, kind }) => allowed
+    ? allowed.has(id) : kind !== 'facebook' && kind !== 'instagram');
   const access = new Map<string, Set<string>>();
   const discoveredTools = new Map<string, Tool>();
   for (const tool of catalog?.tools ?? []) {
@@ -117,7 +118,17 @@ export async function agentConnection({
         const result = await connect((client) => client.callTool({ name, arguments: input }, undefined, {
           timeout: 12_000, signal: context?.abortSignal,
         }));
-        if (result.isError) return { error: 'Agent Connections could not complete the request.' };
+        if (result.isError) {
+          if (name === 'facebook_list_posts' || name === 'instagram_list_posts') {
+            const parsed = CallToolResultSchema.safeParse(result);
+            const failure = parsed.data?.content.find((item) => item.type === 'text')?.text;
+            if (failure === 'SOCIAL_REAUTH_REQUIRED' || failure === 'SOCIAL_ACCESS_DENIED') {
+              return { error: 'Ask the workspace owner to reconnect this account and grant read access in Agent Connections.' };
+            }
+            if (failure === 'SOCIAL_RATE_LIMITED') return { error: 'The social media provider rate-limited this request. Try again later.' };
+          }
+          return { error: 'Agent Connections could not complete the request.' };
+        }
         return result.structuredContent ?? result.content;
       } catch {
         return { error: 'Agent Connections did not confirm the request. Check the outcome before retrying.' };
@@ -130,14 +141,13 @@ export async function agentConnection({
       connect,
       hasTools: (...names) => names.every((name) => access.has(name)),
     } satisfies AgentConnection : undefined,
-    tools: { agentConnection: {
-      ...tools,
+    tools: { agentConnection: Object.assign(tools, {
       list_connections: createTool({
         id: 'list_connections',
         description: 'Check which connected accounts and MCP tools this agent can use. Call this to diagnose missing access to a connected service.',
         inputSchema: z.object({}),
         execute: async () => connections.length ? { connections } : { connections, detail },
       }),
-    } },
+    }) },
   };
 }

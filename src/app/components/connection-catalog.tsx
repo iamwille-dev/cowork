@@ -5,13 +5,15 @@ import { Input } from './input';
 import { useRef, useState } from 'react';
 import {
   ArrowRightIcon, ChevronLeftIcon, ChevronRightIcon, CodeBracketIcon,
-  CommandLineIcon, EnvelopeIcon, MagnifyingGlassIcon, XMarkIcon,
+  CameraIcon, CommandLineIcon, EnvelopeIcon, MagnifyingGlassIcon, RectangleStackIcon, XMarkIcon,
 } from '@heroicons/react/24/outline';
 import styles from './connection-catalog.module.css';
 
 export const connectionApps = [
   { id: 'github', name: 'GitHub', category: 'Development', description: 'Give agents access to the repositories you choose.', icon: CodeBracketIcon },
   { id: 'gmail', name: 'Gmail', category: 'Email', description: 'Give agents read access to a mailbox you choose.', icon: EnvelopeIcon },
+  { id: 'instagram', name: 'Instagram', category: 'Social media', description: 'Give agents read access to posts from an Instagram business or creator account.', icon: CameraIcon },
+  { id: 'facebook', name: 'Facebook', category: 'Social media', description: 'Give agents read access to published posts from Facebook Pages you manage.', icon: RectangleStackIcon },
   { id: 'ssh', name: 'SSH', category: 'Infrastructure', description: 'Connect a host for use with an Agent Connections key.', icon: CommandLineIcon },
 ] as const;
 

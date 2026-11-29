@@ -34,6 +34,7 @@ type app struct {
 	googleIdentity           *oidc.IDTokenVerifier
 	github                   *oauth2.Config
 	githubAppSlug            string
+	social                   map[string]socialProvider
 	origin, issuer, resource string
 	testers                  map[string]bool
 	httpClient               *http.Client
@@ -118,6 +119,7 @@ func configure() (*app, error) {
 		a.github = &oauth2.Config{ClientID: id, ClientSecret: secret, RedirectURL: origin + githubCallback,
 			Endpoint: oauth2.Endpoint{AuthURL: "https://github.com/login/oauth/authorize", TokenURL: "https://github.com/login/oauth/access_token", AuthStyle: oauth2.AuthStyleInParams}}
 	}
+	a.social = configureSocial()
 	return a, nil
 }
 
@@ -147,6 +149,10 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST "+browserPrefix+"/connections/ssh", a.browser(a.createSSH))
 	mux.HandleFunc("POST "+browserPrefix+"/google/start", a.browser(a.startGoogle))
 	mux.HandleFunc("GET "+browserPrefix+"/google/callback", a.finishGoogle)
+	for _, kind := range socialKinds {
+		mux.HandleFunc("POST "+browserPrefix+"/"+kind+"/start", a.browser(a.startSocial(kind)))
+		mux.HandleFunc("GET "+socialCallback(kind), a.finishSocial(kind))
+	}
 	mux.HandleFunc("DELETE "+browserPrefix+"/connections/{id}", a.browser(a.disconnect))
 	mux.HandleFunc("POST "+browserPrefix+"/connections/{id}/agents", a.browser(a.createAgent))
 	mux.HandleFunc("PUT "+browserPrefix+"/connections/{id}/grants/{client}", a.browser(a.grant))
@@ -219,7 +225,11 @@ func randBytes(size int) []byte {
 }
 
 func (a *app) providers(w http.ResponseWriter, _ *http.Request, _, _ string) {
-	writeJSON(w, map[string]bool{"github": a.github != nil, "gmail": a.google != nil})
+	providers := map[string]bool{"github": a.github != nil, "gmail": a.google != nil}
+	for _, kind := range socialKinds {
+		_, providers[kind] = a.social[kind]
+	}
+	writeJSON(w, providers)
 }
 
 func (a *app) canUseOwner(owner string) bool {

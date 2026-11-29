@@ -72,6 +72,17 @@ Set `MCP_RESOURCE_URL` to the full public MCP URL. Set the worker's `AGENT_CONNE
 
 For private repository commit history, the GitHub App installation must include the repository and grant **Contents: Read-only** or higher. If you add the permission to an existing app, the installation owner must approve it in GitHub. Agents discover `github_list_commits` through their configured MCP gateway. Pass a branch as `ref` and set `limit` to 1 to get its latest commit, or omit `ref` for the repository's default branch.
 
+### Connect Instagram and Facebook
+
+Set the provider credentials in the Encore environment and register each callback on the public HTTPS Cowork origin.
+
+- **Instagram** uses Business Login for Instagram. Set `INSTAGRAM_CLIENT_ID` and `INSTAGRAM_CLIENT_SECRET` from Instagram business login settings in the Meta App Dashboard. Register `/integrations/agent-connections/instagram/callback` and enable `instagram_business_basic` for business and creator accounts. [Meta Business Login for Instagram](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-instagram-login/business-login)
+- **Facebook** uses Facebook Login for Business with a User access token configuration. Set `FACEBOOK_CLIENT_ID`, `FACEBOOK_CLIENT_SECRET`, and `FACEBOOK_LOGIN_CONFIG_ID`. Register `/integrations/agent-connections/facebook/callback` and enable `pages_show_list` and `pages_read_engagement`. If the app accepts explicit scopes instead of a login configuration, leave `FACEBOOK_LOGIN_CONFIG_ID` blank. [Meta Facebook Login for Business](https://developers.facebook.com/documentation/facebook-login/facebook-login-for-business)
+
+Use Meta app roles or test accounts during development. Obtain the required Meta access and App Review approval before onboarding external accounts. [Meta Instagram API setup](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-instagram-login/get-started)
+
+As workspace owner, open **Settings → Agent Connections**, connect an Instagram professional account or authorize Pages you manage in Facebook, then grant the account or Page to the **Social Media** agent. Ask the agent to summarize recent Instagram posts or list recently published posts from a specific Page. These connections provide read-only access. Reconnecting the same account preserves its grants. Instagram renews tokens on use within seven days of expiration. If a token expires or Meta withdraws its permissions, reconnect the account in Settings. Disconnecting removes the account and its grants from Cowork. You can also remove the app’s authorization from your account settings on the provider.
+
 ## Upgrade an existing installation
 
 Stop the old backend and back up its `.cowork` directory. Keep that directory mounted at the same path, set `DATABASE_URL` to a fresh Cowork database, set `COWORK_REQUIRE_LEGACY_STATE=1`, and start the updated backend. The first database connection creates the tables and imports `backend/.cowork/state.json` in a single transaction. The backend verifies the imported records before committing and logs aggregate counts after the commit. PostgreSQL records the completed import, so restarts keep using the current database records. Verify that an existing account can sign in and open its conversations before archiving the original file. The import leaves `state.json` on disk, so protect it as a backup. It may contain plaintext Agent Connection credentials.

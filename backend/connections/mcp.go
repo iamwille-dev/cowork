@@ -87,6 +87,7 @@ func (a *app) mountMCP(mux *http.ServeMux) {
 		return nil, output, err
 	})
 	a.mountGitHubTools(server)
+	a.mountSocialTools(server)
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	serve := func(w http.ResponseWriter, r *http.Request, p principal) {
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)

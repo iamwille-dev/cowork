@@ -13,6 +13,7 @@ type connection struct {
 	ID      string          `json:"id"`
 	Kind    string          `json:"kind"`
 	Login   string          `json:"login,omitempty"`
+	Label   string          `json:"label,omitempty"`
 	Email   string          `json:"email,omitempty"`
 	Host    string          `json:"host,omitempty"`
 	Port    int             `json:"port,omitempty"`
@@ -24,7 +25,7 @@ type connection struct {
 func (a *app) connections(ctx context.Context, owner, client string) ([]connection, error) {
 	rows, err := a.db.QueryContext(ctx, `
   SELECT c.id,c.kind,COALESCE(c.email,''),COALESCE(c.github_login,''),COALESCE(c.ssh_host,''),
-   COALESCE(c.ssh_port,0),COALESCE(c.ssh_user,''),g.client_id,ac.name FROM connections c
+   COALESCE(c.ssh_port,0),COALESCE(c.ssh_user,''),COALESCE(c.social_label,''),g.client_id,ac.name FROM connections c
   LEFT JOIN agent_grants g ON $2='' AND g.owner_id=c.owner_id AND g.connection_id=c.id
   LEFT JOIN agent_credentials ac ON ac.owner_id=g.owner_id AND ac.connection_id=g.connection_id AND ac.client_id=g.client_id
   WHERE c.owner_id=$1 AND ($2='' OR EXISTS (SELECT 1 FROM connection_access ca WHERE ca.owner_id=c.owner_id AND ca.connection_id=c.id AND ca.client_id=$2))
@@ -37,7 +38,7 @@ func (a *app) connections(ctx context.Context, owner, client string) ([]connecti
 	for rows.Next() {
 		var entry connection
 		var clientID, agentName sql.NullString
-		if err := rows.Scan(&entry.ID, &entry.Kind, &entry.Email, &entry.Login, &entry.Host, &entry.Port, &entry.User, &clientID, &agentName); err != nil {
+		if err := rows.Scan(&entry.ID, &entry.Kind, &entry.Email, &entry.Login, &entry.Host, &entry.Port, &entry.User, &entry.Label, &clientID, &agentName); err != nil {
 			return nil, err
 		}
 		if len(result) == 0 || result[len(result)-1].ID != entry.ID {

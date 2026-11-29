@@ -32,7 +32,7 @@ func (a *app) startActivity(ctx context.Context, operation, connectionID string)
 		_, err := a.db.ExecContext(writeCtx, `
 			INSERT INTO activity_logs
 				(owner_id, client_id, agent_name, connection_id, connection_label, operation, succeeded, duration_ms)
-			SELECT $1, $2, $3, c.id, COALESCE(c.email, c.github_login, c.ssh_host), $5, $6, $7
+			SELECT $1, $2, $3, c.id, COALESCE(c.email, c.github_login, c.ssh_host, c.social_label), $5, $6, $7
 			FROM (SELECT 1) AS event
 			LEFT JOIN connections c ON c.owner_id=$1 AND c.id=$4`,
 			p.owner, p.client, p.name, connectionID, operation, succeeded, duration)

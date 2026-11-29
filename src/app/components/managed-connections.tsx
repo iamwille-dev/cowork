@@ -9,9 +9,9 @@ import { ConnectionCatalog, connectionApps, type ConnectionAppId } from './conne
 import type { WorkspaceAgent } from '../lib/workspace-agents';
 
 const prefix = '/integrations/agent-connections';
-type Provider = 'github' | 'gmail';
+type Provider = Exclude<ConnectionAppId, 'ssh'>;
 type AgentIdentity = { id: string; name: string };
-type Connection = { id: string; kind: string; login?: string; email?: string; host?: string; user?: string; agents?: AgentIdentity[]; clients?: string[] };
+type Connection = { id: string; kind: string; label?: string; login?: string; email?: string; host?: string; user?: string; agents?: AgentIdentity[]; clients?: string[] };
 type Activity = { id: string; agentName: string; connectionLabel: string; operation: string; succeeded: boolean; occurredAt: string };
 export type AgentGrants = Record<string, string[]>;
 type GatewayKey = AgentIdentity & { credential?: string };
@@ -26,10 +26,10 @@ async function gateway<T>(path: string, method = 'GET', body?: object): Promise<
 }
 
 function label(connection: Connection) {
-  return connection.login || connection.email || [connection.user, connection.host].filter(Boolean).join('@') || connection.kind;
+  return connection.label || connection.login || connection.email || [connection.user, connection.host].filter(Boolean).join('@') || connection.kind;
 }
 function labelProvider(kind: string) {
-  return kind === 'github' ? 'GitHub' : kind === 'gmail' ? 'Gmail' : 'SSH';
+  return connectionApps.find(({ id }) => id === kind)?.name ?? kind;
 }
 function formData(event: FormEvent<HTMLFormElement>) {
   event.preventDefault();
@@ -80,17 +80,18 @@ export function ManagedConnections({ enabled, agents, grants, onGrants, savingGr
     if (!enabled) return;
     void refresh();
     const url = new URL(window.location.href);
-    const result = url.searchParams.get('github') ?? url.searchParams.get('google');
-    if (result) {
-      if (result === 'connected') setStatus('Connection saved.');
-      else if (result === 'requested') setStatus('GitHub is waiting for installation approval. Authorize it here after approval.');
-      else if (result === 'scope') setError('Gmail read access was declined. Reconnect and grant read access to continue.');
-      else if (result === 'offline') setError('Google didn’t grant lasting access. Reconnect the Gmail account to try again.');
-      else setError('The provider did not finish connecting. Start again when ready.');
-      url.searchParams.delete('github');
-      url.searchParams.delete('google');
-      window.history.replaceState(window.history.state, '', url);
-    }
+    const provider = ['github', 'google', 'instagram', 'facebook'].find((id) => url.searchParams.has(id));
+    if (!provider) return;
+    const result = url.searchParams.get(provider);
+    const name = labelProvider(provider === 'google' ? 'gmail' : provider);
+    if (result === 'connected') setStatus('Connection saved.');
+    else if (result === 'requested') setStatus('GitHub is waiting for installation approval. Authorize it here after approval.');
+    else if (result === 'scope') setError(`${name} didn’t grant read access. Reconnect and grant access to continue.`);
+    else if (result === 'offline') setError('Google didn’t grant lasting access. Reconnect the Gmail account to try again.');
+    else if (result === 'no-accounts') setError('Facebook returned no available Pages. Reconnect and select a Page you manage.');
+    else setError(`${name} did not finish connecting. Start again when ready.`);
+    url.searchParams.delete(provider);
+    window.history.replaceState(window.history.state, '', url);
   }, [enabled, refresh]);
 
   async function action(run: () => Promise<void>) {
@@ -110,7 +111,7 @@ export function ManagedConnections({ enabled, agents, grants, onGrants, savingGr
 
   function connect(provider: Provider, existing = false) {
     return action(async () => {
-      const path = provider === 'github' ? '/github/start' + (existing ? '?mode=authorize' : '') : '/google/start';
+      const path = `/${provider === 'gmail' ? 'google' : provider}/start${existing ? '?mode=authorize' : ''}`;
       const { url } = await gateway<{ url: string }>(path, 'POST');
       window.location.assign(url);
     });
