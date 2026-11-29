@@ -29,6 +29,13 @@ func TestInstagramUnifiedOAuthAndPosts(t *testing.T) {
 		switch r.URL.Path {
 		case "/v27.0/oauth/access_token":
 			exchanges++
+			// Meta binds this code to the exact redirect URI in the login dialog.
+			if q.Get("redirect_uri") != a.origin+socialCallback("instagram") {
+				reply := httptest.NewRecorder()
+				reply.WriteHeader(http.StatusBadRequest)
+				reply.Body.WriteString(`{"error":{"code":100,"error_subcode":36008}}`)
+				return reply.Result(), nil
+			}
 			if q.Get("client_id") != "meta-app" || q.Get("client_secret") != "meta-secret" || q.Get("code") != "code" || q.Get("grant_type") != "" {
 				t.Fatal("incorrect system-user exchange")
 			}
