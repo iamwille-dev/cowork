@@ -186,7 +186,8 @@ function ClerkWorkspace(props: WorkspaceAccessProps) {
   if (!isLoaded) return <main className="workspace-setup"><p role="status">Loading Cowork…</p></main>;
   if (!isSignedIn) return <>
     <WorkspaceGuestTopbar theme={theme} toggleTheme={toggleTheme} />
-    <main><ClerkSignIn initialMode={props.invitation ? 'signup' : props.initialMode} invitationPath={props.invitation ? teamJoinPath : undefined} /></main>
+    <main><ClerkSignIn key={props.initialMode} initialMode={props.initialMode}
+      invitationPath={props.invitation ? teamJoinPath : undefined} /></main>
   </>;
   return <WorkspaceContent key={userId} {...props} clerkSignOut={() => signOut({ redirectUrl: props.invitation ? teamJoinPath : '/conversations' })} />;
 }

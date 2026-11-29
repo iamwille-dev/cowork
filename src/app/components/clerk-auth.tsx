@@ -62,6 +62,7 @@ export function ClerkSignIn({ initialMode = 'login', invitationPath }: { initial
   const focusWidget = useRef(false);
   const label = signup ? 'Create your Cowork account' : 'Sign in to Cowork';
   const fallback = <p className={`${styles.card} ${styles.form}`} role="status">Loading {signup ? 'account creation' : 'sign-in'}…</p>;
+  const inviteSignupPath = invitationPath ? `${invitationPath}&signup=1` : undefined;
 
   useEffect(() => {
     if (focusWidget.current) widget.current?.focus();
@@ -71,7 +72,7 @@ export function ClerkSignIn({ initialMode = 'login', invitationPath }: { initial
   function changeMode() {
     const url = new URL(window.location.href);
     url.hash = '';
-    if (!invitationPath && url.pathname === '/conversations') {
+    if (url.pathname === '/conversations') {
       if (signup) url.searchParams.delete('signup');
       else url.searchParams.set('signup', '1');
     }
@@ -81,11 +82,16 @@ export function ClerkSignIn({ initialMode = 'login', invitationPath }: { initial
   }
 
   return <AccountAccess>
+    {invitationPath && <div className="mb-4">
+      <p className="text-sm">Use the email address on your invitation.</p>
+      <AccountModeSwitch signup={signup} onSwitch={changeMode} />
+    </div>}
     <div className={styles.clerkWidget} ref={widget} role="group" aria-label={label} tabIndex={-1}>
-      {invitationPath && <p className="mb-3 text-sm">Use the email address your teammate invited.</p>}
-      {signup ? <SignUp appearance={accountAppearance} routing="hash" fallbackRedirectUrl="/conversations" forceRedirectUrl={invitationPath} fallback={fallback} />
-        : <SignIn appearance={accountAppearance} routing="hash" fallbackRedirectUrl="/conversations" forceRedirectUrl={invitationPath} fallback={fallback} />}
+      {signup ? <SignUp appearance={accountAppearance} routing="hash" fallbackRedirectUrl="/conversations"
+        signInUrl={invitationPath} signInForceRedirectUrl={invitationPath} forceRedirectUrl={invitationPath} fallback={fallback} />
+        : <SignIn appearance={accountAppearance} routing="hash" fallbackRedirectUrl="/conversations"
+          signUpUrl={inviteSignupPath} signUpForceRedirectUrl={invitationPath} forceRedirectUrl={invitationPath} fallback={fallback} />}
     </div>
-    <AccountModeSwitch signup={signup} onSwitch={changeMode} />
+    {!invitationPath && <AccountModeSwitch signup={signup} onSwitch={changeMode} />}
   </AccountAccess>;
 }
