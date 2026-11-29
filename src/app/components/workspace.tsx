@@ -191,7 +191,13 @@ function ClerkWorkspace(props: WorkspaceAccessProps) {
   </>;
   return <WorkspaceContent key={userId} {...props} clerkSignOut={async () => {
       try { sessionStorage.removeItem(teamInviteStorage); } catch { /* Storage may be disabled. */ }
-      await signOut({ redirectUrl: props.invitation ? teamJoinPath : '/conversations' });
+      // Clerk's hash router can restore its initial invitation fragment during
+      // a client-side redirect. Replace the document after revocation so neither
+      // that fragment nor the previous workspace's in-memory state survives.
+      await signOut(() => {
+        try { sessionStorage.removeItem(teamInviteStorage); } catch { /* Storage may be disabled. */ }
+        window.location.replace('/conversations');
+      });
     }} />;
 }
 
