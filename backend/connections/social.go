@@ -40,8 +40,11 @@ type socialToken struct {
 }
 
 type socialCredential struct {
-	Token     string    `json:"token"`
-	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	Token            string    `json:"token"`
+	ExpiresAt        time.Time `json:"expires_at,omitempty"`
+	LoginMode        string    `json:"login_mode,omitempty"`
+	ClientBusinessID string    `json:"client_business_id,omitempty"`
+	ConfigID         string    `json:"config_id,omitempty"`
 }
 
 type socialAccount struct {
@@ -82,6 +85,14 @@ func configureSocial() map[string]socialProvider {
 			graphURL:         "https://graph.instagram.com",
 		}
 	}
+	if configID := os.Getenv("INSTAGRAM_LOGIN_CONFIG_ID"); configID != "" {
+		delete(providers, "instagram")
+		if facebook, ok := providers["facebook"]; ok {
+			facebook.configID = configID
+			facebook.authorizationURL = "https://www.facebook.com/dialog/oauth"
+			providers["instagram"] = facebook
+		}
+	}
 	return providers
 }
 
@@ -120,7 +131,12 @@ func (a *app) startSocial(kind string) func(http.ResponseWriter, *http.Request, 
 			"state": {state}, "client_id": {provider.id}, "response_type": {"code"},
 			"redirect_uri": {a.origin + socialCallback(kind)},
 		}
-		if kind == "instagram" {
+		if kind == "instagram" && provider.configID != "" {
+			query.Set("config_id", provider.configID)
+			query.Set("prompt", "login")
+			query.Set("display", "popup")
+			query.Set("override_default_response_type", "true")
+		} else if kind == "instagram" {
 			query.Set("scope", "instagram_business_basic")
 			query.Set("enable_fb_login", "false")
 			query.Set("force_reauth", "true")
@@ -247,6 +263,9 @@ func (a *app) facebookAccounts(ctx context.Context, provider socialProvider, cod
 }
 
 func (a *app) instagramAccount(ctx context.Context, provider socialProvider, code string) ([]socialAccount, error) {
+	if provider.configID != "" {
+		return a.instagramUnifiedAccounts(ctx, provider, code)
+	}
 	var result struct {
 		socialToken
 		Data []socialToken `json:"data"`
@@ -296,6 +315,9 @@ func (a *app) instagramAccount(ctx context.Context, provider socialProvider, cod
 }
 
 func instagramGraph(provider socialProvider) string {
+	if provider.configID != "" {
+		return provider.graphURL
+	}
 	return provider.graphURL + "/" + metaGraphVersion
 }
 
@@ -392,5 +414,61 @@ func (a *app) socialRequest(ctx context.Context, method, endpoint string, params
 		return errSocialLimit
 	default:
 		return errSocialRequest
+	}
+}
+
+// Unified login's /me is a business integration system user, not an Instagram account.
+func (a *app) instagramUnifiedAccounts(ctx context.Context, provider socialProvider, code string) ([]socialAccount, error) {
+	var token socialToken
+	params := url.Values{"client_id": {provider.id}, "client_secret": {provider.secret}, "code": {code}}
+	if err := a.socialRequest(ctx, http.MethodGet, provider.graphURL+"/oauth/access_token", params, "", &token); err != nil {
+		return nil, err
+	}
+	if token.AccessToken == "" || token.ExpiresIn < 0 {
+		return nil, errSocialRequest
+	}
+	var identity struct {
+		ClientBusinessID string `json:"client_business_id"`
+	}
+	if err := a.socialRequest(ctx, http.MethodGet, provider.graphURL+"/me", facebookParams(provider, token.AccessToken, url.Values{"fields": {"client_business_id"}}), token.AccessToken, &identity); err != nil {
+		return nil, err
+	}
+	if !socialSubjectPattern.MatchString(identity.ClientBusinessID) {
+		return nil, errSocialRequest
+	}
+	credential := socialCredential{Token: token.AccessToken, LoginMode: "unified", ClientBusinessID: identity.ClientBusinessID, ConfigID: provider.configID}
+	if token.ExpiresIn > 0 {
+		credential.ExpiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
+	}
+	type profile struct {
+		ID       string `json:"id"`
+		Username string `json:"username"`
+	}
+	params = facebookParams(provider, token.AccessToken, url.Values{"fields": {"id,username"}, "limit": {"50"}})
+	var accounts []socialAccount
+	seen := make(map[string]bool)
+	for {
+		var result socialPage[profile]
+		if err := a.socialRequest(ctx, http.MethodGet, provider.graphURL+"/me/assigned_instagram_accounts", params, token.AccessToken, &result); err != nil {
+			return nil, err
+		}
+		if result.Data == nil {
+			return nil, errSocialRequest
+		}
+		for _, profile := range result.Data {
+			if !socialSubjectPattern.MatchString(profile.ID) || profile.Username == "" {
+				return nil, errSocialRequest
+			}
+			accounts = append(accounts, socialAccount{profile.ID, "@" + profile.Username, credential})
+		}
+		if result.Paging.Next == "" {
+			return accounts, nil
+		}
+		next := result.nextCursor()
+		if next == "" || seen[next] {
+			return nil, errSocialRequest
+		}
+		seen[next] = true
+		params.Set("after", next)
 	}
 }
