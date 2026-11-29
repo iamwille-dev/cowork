@@ -445,7 +445,10 @@ func (a *app) socialRequest(ctx context.Context, method, endpoint string, params
 // Unified login's /me is a business integration system user, not an Instagram account.
 func (a *app) instagramUnifiedAccounts(ctx context.Context, provider socialProvider, code string) ([]socialAccount, error) {
 	var token socialToken
-	params := url.Values{"client_id": {provider.id}, "client_secret": {provider.secret}, "code": {code}}
+	params := url.Values{
+		"client_id": {provider.id}, "client_secret": {provider.secret}, "code": {code},
+		"redirect_uri": {a.origin + socialCallback("instagram")},
+	}
 	if err := a.socialRequest(ctx, http.MethodGet, provider.graphURL+"/oauth/access_token", params, "", &token); err != nil {
 		return nil, err
 	}
