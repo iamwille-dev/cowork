@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -158,7 +159,11 @@ func (a *app) finishSocial(kind string) http.HandlerFunc {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
 		status := "failed"
+		stage := "validate_callback"
 		defer func() {
+			if status != "connected" {
+				slog.Warn("Social connection failed", "provider", kind, "stage", stage, "result", status)
+			}
 			http.Redirect(w, r, a.origin+"/settings?section=agent-connection&"+kind+"="+status, http.StatusSeeOther)
 		}()
 		provider, configured := a.social[kind]
@@ -167,6 +172,7 @@ func (a *app) finishSocial(kind string) http.HandlerFunc {
 		if !configured || err != nil || query.Get("state") == "" {
 			return
 		}
+		stage = "validate_intent"
 		ctx := r.Context()
 		var owner string
 		err = a.db.QueryRowContext(ctx, `DELETE FROM social_intents WHERE state=$1 AND kind=$2
@@ -175,10 +181,12 @@ func (a *app) finishSocial(kind string) http.HandlerFunc {
 			return
 		}
 		a.socialCookie(w, kind, "", -1)
+		stage = "authorization_code"
 		code := query.Get("code")
 		if code == "" {
 			return
 		}
+		stage = "fetch_accounts"
 		var accounts []socialAccount
 		if kind == "facebook" {
 			accounts, err = a.facebookAccounts(ctx, provider, code)
@@ -192,8 +200,11 @@ func (a *app) finishSocial(kind string) http.HandlerFunc {
 			return
 		case len(accounts) == 0:
 			status = "no-accounts"
-		case a.saveSocialAccounts(ctx, kind, owner, accounts) == nil:
-			status = "connected"
+		default:
+			stage = "save_accounts"
+			if a.saveSocialAccounts(ctx, kind, owner, accounts) == nil {
+				status = "connected"
+			}
 		}
 	}
 }
@@ -357,6 +368,17 @@ func facebookParams(provider socialProvider, token string, params url.Values) ur
 }
 
 func (a *app) socialRequest(ctx context.Context, method, endpoint string, params url.Values, token string, output any) error {
+	// Only log a fixed operation name and numeric provider error codes. Never log
+	// request URLs, response messages, tokens, app secrets, or authorization codes.
+	operation := "resource"
+	parsed, _ := url.Parse(endpoint)
+	if parsed != nil {
+		for _, name := range []string{"oauth/access_token", "me", "me/assigned_instagram_accounts"} {
+			if strings.HasSuffix(parsed.Path, "/"+name) {
+				operation = name
+			}
+		}
+	}
 	var body io.Reader
 	if method == http.MethodPost {
 		body = strings.NewReader(params.Encode())
@@ -377,6 +399,7 @@ func (a *app) socialRequest(ctx context.Context, method, endpoint string, params
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
+		slog.Warn("Social API request failed", "operation", operation, "reason", "transport")
 		return errSocialRequest
 	}
 	defer resp.Body.Close()
@@ -393,10 +416,12 @@ func (a *app) socialRequest(ctx context.Context, method, endpoint string, params
 	}
 	var failure struct {
 		Error struct {
-			Code int `json:"code"`
+			Code    int `json:"code"`
+			Subcode int `json:"error_subcode"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(data, &failure)
+	slog.Warn("Social API request failed", "operation", operation, "http_status", resp.StatusCode, "code", failure.Error.Code, "subcode", failure.Error.Subcode)
 	switch failure.Error.Code {
 	case 190, 102:
 		return errSocialReauth
