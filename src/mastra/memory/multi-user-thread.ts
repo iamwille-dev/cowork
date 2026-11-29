@@ -22,7 +22,7 @@ type ChannelThread = {
 
 export function sharedChannelMemory({ Channel, WorkspaceID, Installation, Agent, Conversation, ThreadID }: ChannelThread) {
   const scope = createHash('sha256').update(JSON.stringify([Channel, WorkspaceID, Installation, Agent ?? '', Conversation, ThreadID ?? ''])).digest('hex');
-  const thread = `cowork:${Channel}:${scope}`;
+  const thread = `cowork:${WorkspaceID}:${Channel}:${scope}`;
   return { thread, resource: thread };
 }
 

@@ -16,12 +16,14 @@ import (
 	"github.com/clerk/clerk-sdk-go/v2"
 	clerkhttp "github.com/clerk/clerk-sdk-go/v2/http"
 	"github.com/clerk/clerk-sdk-go/v2/jwks"
+	clerkSessions "github.com/clerk/clerk-sdk-go/v2/session"
 	"github.com/clerk/clerk-sdk-go/v2/user"
 )
 
 type clerkClients struct {
-	keys  *jwks.Client
-	users *user.Client
+	keys     *jwks.Client
+	users    *user.Client
+	sessions *clerkSessions.Client
 }
 
 var clerkBackend = sync.OnceValue(func() clerkClients {
@@ -29,7 +31,7 @@ var clerkBackend = sync.OnceValue(func() clerkClients {
 	config := &clerk.ClientConfig{BackendConfig: clerk.BackendConfig{
 		Key: &secret, HTTPClient: &http.Client{Timeout: 5 * time.Second},
 	}}
-	return clerkClients{jwks.NewClient(config), user.NewClient(config)}
+	return clerkClients{jwks.NewClient(config), user.NewClient(config), clerkSessions.NewClient(config)}
 })
 
 func clerkEnabled() bool {
@@ -52,19 +54,20 @@ func clerkSessionCookie(r *http.Request) (*http.Cookie, error) {
 	return r.Cookie("__session")
 }
 
-func clerkSession(w http.ResponseWriter, r *http.Request) (string, string) {
+func clerkSession(w http.ResponseWriter, r *http.Request) (string, string, bool) {
 	issuer := strings.TrimSpace(os.Getenv("COWORK_CLERK_ISSUER"))
 	origin := strings.TrimRight(strings.TrimSpace(os.Getenv("COWORK_PUBLIC_URL")), "/")
 	cookie, err := clerkSessionCookie(r)
 	if err != nil || issuer == "" || origin == "" || os.Getenv("CLERK_SECRET_KEY") == "" {
-		return "", ""
+		return "", "", false
 	}
 	if requestOrigin := r.Header.Get("Origin"); requestOrigin != "" && requestOrigin != origin {
-		return "", ""
+		return "", "", false
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	var subject, sessionID string
+	var mfa bool
 	clerkhttp.WithHeaderAuthorization(
 		clerkhttp.JWKSClient(clerkBackend().keys),
 		clerkhttp.AuthorizationJWTExtractor(func(*http.Request) string { return cookie.Value }),
@@ -72,12 +75,17 @@ func clerkSession(w http.ResponseWriter, r *http.Request) (string, string) {
 		clerkhttp.AuthorizationFailureHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})),
 		func(params *clerkhttp.AuthorizationParams) error { params.ProxyURL = &issuer; return nil },
 	)(http.HandlerFunc(func(_ http.ResponseWriter, authenticated *http.Request) {
-		if claims, ok := clerk.SessionClaimsFromContext(authenticated.Context()); ok && claims.SessionID != "" && claims.Expiry != nil {
+		if claims, ok := clerk.SessionClaimsFromContext(authenticated.Context()); ok && claims.SessionID != "" && claims.Expiry != nil && claims.IssuedAt != nil &&
+			*claims.Expiry > *claims.IssuedAt && *claims.Expiry-*claims.IssuedAt <= 24*60*60 {
 			subject = claims.Subject
 			sessionID = claims.SessionID
+			mfa = claims.FactorVerificationAge[1] >= 0
 		}
 	})).ServeHTTP(w, r.WithContext(ctx))
-	return subject, sessionID
+	if subject == "" || !ActiveClerkSession(ctx, subject, sessionID) {
+		return "", "", false
+	}
+	return subject, sessionID, mfa
 }
 
 // AgentConnectionsIdentity authenticates an owner using Cowork's workspace rules.
@@ -85,9 +93,12 @@ func AgentConnectionsIdentity(w http.ResponseWriter, r *http.Request) (string, s
 	if !clerkEnabled() {
 		return "", "", http.StatusServiceUnavailable
 	}
-	subject, session := clerkSession(w, r)
+	subject, session, mfa := clerkSession(w, r)
 	if subject == "" {
 		return "", "", http.StatusUnauthorized
+	}
+	if r.Method != http.MethodGet && !adminMFASatisfied(mfa) {
+		return "", "", http.StatusForbidden
 	}
 	if !AgentConnectionsOwnerExists(subject) {
 		return "", "", http.StatusForbidden
@@ -367,4 +378,67 @@ func (space *Workspace) threadAgent(id string) workspaceAgent {
 	}
 	agent, _ := space.agent("")
 	return agent
+}
+
+// ActiveClerkSession checks provider-side revocation on every browser request.
+// Do not cache a successful result: logout must invalidate an unexpired JWT.
+func ActiveClerkSession(ctx context.Context, subject, id string) bool {
+	if subject == "" || id == "" {
+		return false
+	}
+	session, err := clerkBackend().sessions.Get(ctx, id)
+	return err == nil && session != nil && session.ID == id && session.UserID == subject && session.Status == "active" && session.ExpireAt > time.Now().UnixMilli()
+}
+
+func adminMFASatisfied(verified bool) bool {
+	return !clerkEnabled() || os.Getenv("COWORK_REQUIRE_ADMIN_MFA") != "1" || verified
+}
+
+// revokeOtherSessions gives users an explicit way to end all other device sessions,
+// including after changing a password. The current identity/session is never client-supplied.
+func revokeOtherSessions(w http.ResponseWriter, r *http.Request, subject, current string) {
+	if r.Method != http.MethodPost {
+		fail(w, http.StatusMethodNotAllowed, "Use a JSON POST.")
+		return
+	}
+	if subject == "" || current == "" {
+		fail(w, http.StatusUnauthorized, "Sign in to continue.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	limit, offset := int64(100), int64(0)
+	var ids []string
+	for {
+		page, err := clerkBackend().sessions.List(ctx, &clerkSessions.ListParams{UserID: &subject, ListParams: clerk.ListParams{Limit: &limit, Offset: &offset}})
+		if err != nil || page == nil {
+			fail(w, http.StatusBadGateway, "Could not load your sessions. Try again.")
+			return
+		}
+		for _, session := range page.Sessions {
+			if session.UserID != subject {
+				fail(w, http.StatusBadGateway, "Could not verify session ownership.")
+				return
+			}
+			if session.ID != current && session.Status == "active" {
+				ids = append(ids, session.ID)
+			}
+		}
+		offset += int64(len(page.Sessions))
+		if len(page.Sessions) == 0 || offset >= page.TotalCount {
+			break
+		}
+		if offset >= 10000 {
+			fail(w, http.StatusBadGateway, "Too many sessions to process. Contact support.")
+			return
+		}
+	}
+	for _, id := range ids {
+		session, err := clerkBackend().sessions.Revoke(ctx, &clerkSessions.RevokeParams{ID: id})
+		if err != nil || session == nil || session.Status != "revoked" {
+			fail(w, http.StatusBadGateway, "Some sessions could not be ended. Try again.")
+			return
+		}
+	}
+	jsonReply(w, http.StatusOK, map[string]int{"revoked": len(ids)})
 }
