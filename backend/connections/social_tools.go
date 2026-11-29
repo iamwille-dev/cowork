@@ -75,12 +75,18 @@ func (a *app) listSocialPosts(ctx context.Context, p principal, kind string, pro
 	}
 	endpoint := provider.graphURL + "/" + subject + "/published_posts"
 	if kind == "instagram" {
+		if (provider.configID != "") != (credential.LoginMode == "unified") {
+			return output, errSocialReauth
+		}
 		credential, err = a.refreshInstagram(ctx, p, in.ConnectionID, provider, sealed, credential)
 		if err != nil {
 			return output, err
 		}
 		endpoint = instagramGraph(provider) + "/" + subject + "/media"
 		params.Set("fields", "id,caption,media_type,timestamp,permalink")
+		if credential.LoginMode == "unified" {
+			facebookParams(provider, credential.Token, params)
+		}
 	} else {
 		params.Set("fields", "id,message,created_time,permalink_url")
 		facebookParams(provider, credential.Token, params)
@@ -114,6 +120,13 @@ func (a *app) socialAccess(ctx context.Context, p principal, kind, id string) (s
 }
 
 func (a *app) refreshInstagram(ctx context.Context, p principal, id string, provider socialProvider, sealed []byte, credential socialCredential) (socialCredential, error) {
+	if credential.LoginMode == "unified" {
+		// System-user tokens must never use the legacy Instagram refresh endpoint.
+		if !credential.ExpiresAt.IsZero() && !credential.ExpiresAt.After(time.Now()) {
+			return socialCredential{}, errSocialReauth
+		}
+		return credential, nil
+	}
 	remaining := time.Until(credential.ExpiresAt)
 	if remaining <= 0 {
 		return socialCredential{}, errSocialReauth
