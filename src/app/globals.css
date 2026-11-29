@@ -186,6 +186,11 @@ main { @apply min-w-0; }
 .settings-nav-header :is(button, a):hover { background: var(--soft); color: var(--ink); }
 .settings-nav-header button[aria-current="page"] { background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
 .settings-nav-header :is(button, a):focus-visible { outline-offset: -2px; }
+:root[data-theme="dark"] .settings-nav-header button[aria-current="page"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+:root[data-theme="dark"] .settings-nav-header button[aria-current="page"]:focus-visible { outline-offset: 2px; }
 .settings-content { padding-inline: var(--settings-inset); }
 .settings-form-section { padding-block: 24px; }
 .settings-form-section + .settings-form-section { border-top: 1px solid var(--line); }
