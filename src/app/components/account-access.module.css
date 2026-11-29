@@ -71,6 +71,24 @@
 
 .switch button { margin-inline-start: 3px; }
 
+.legalLinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  margin-top: 8px;
+  padding-inline: clamp(1.25rem, 3vw, 1.75rem);
+  color: var(--accent-text);
+  font-size: .875rem;
+}
+
+.legalLinks a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  text-decoration: underline;
+  text-underline-offset: .23em;
+}
+
 .textButton {
   min-height: 44px;
   color: var(--accent-text);

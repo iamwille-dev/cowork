@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { ArrowRightIcon, SparklesIcon } from '@heroicons/react/24/outline';
 
-type PublicPage = 'home' | 'how-it-works' | 'faq';
+type PublicPage = 'home' | 'how-it-works' | 'faq' | 'privacy' | 'terms';
 
 function Brand() {
   return <Link href="/" className="landing-brand" aria-label="Cowork home">
@@ -10,7 +10,7 @@ function Brand() {
 }
 
 export function LandingHeader({ currentPage = 'home' }: { currentPage?: PublicPage }) {
-  const rolesHref = { home: '#roles', 'how-it-works': '#agents', faq: '/#roles' }[currentPage];
+  const rolesHref = currentPage === 'home' ? '#roles' : currentPage === 'how-it-works' ? '#agents' : '/#roles';
 
   return <header className="landing-header">
     <div className="landing-wrap landing-nav">
@@ -33,6 +33,8 @@ export function LandingFooter({ currentPage = 'home' }: { currentPage?: PublicPa
       {currentPage === 'faq'
         ? <Link href="/" className="landing-small-link">Back to home</Link>
         : <Link href="/faq" className="landing-small-link">FAQ</Link>}
+      <Link href="/privacy" className="landing-small-link" aria-current={currentPage === 'privacy' ? 'page' : undefined}>Privacy Policy</Link>
+      <Link href="/terms" className="landing-small-link" aria-current={currentPage === 'terms' ? 'page' : undefined}>Terms of Service</Link>
     </nav>
     <Link href="/conversations" className="landing-small-link">Open workspace <ArrowRightIcon aria-hidden="true" /></Link>
   </footer>;

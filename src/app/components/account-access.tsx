@@ -1,5 +1,6 @@
 import { useId, type ReactNode } from 'react';
 import Image from 'next/image';
+import Link from 'next/link';
 import {
   BellIcon, ChatBubbleLeftRightIcon, CheckCircleIcon, DocumentTextIcon, FolderIcon, PhotoIcon, RectangleGroupIcon,
 } from '@heroicons/react/24/outline';
@@ -12,7 +13,13 @@ export function AccountAccess({ children }: { children: ReactNode }) {
   const previewTitle = useId();
 
   return <section className={styles.layout}>
-    <div className={styles.formColumn}>{children}</div>
+    <div className={styles.formColumn}>
+      {children}
+      <nav className={styles.legalLinks} aria-label="Legal">
+        <Link href="/privacy">Privacy Policy</Link>
+        <Link href="/terms">Terms of Service</Link>
+      </nav>
+    </div>
     <aside className={styles.previewStage} aria-labelledby={previewTitle}>
       <div className={styles.preview}>
         <header className={styles.previewHeader}>
