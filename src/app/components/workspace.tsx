@@ -21,6 +21,7 @@ import { ClerkSignIn, useClerkMode } from './clerk-auth';
 import type { AccountMode } from './account-access';
 import { ConnectionActivity } from './managed-connections';
 import { WorkspaceOnboarding } from './onboarding';
+import { teamJoinPath, type TeamInvitation, type TeamInvitationResult, type TeamMember } from '../lib/team';
 import type { AgentMemory, WorkspaceAgent } from '../lib/workspace-agents';
 import { AssigneeOptions, TaskBoard, type ScheduleAction, type Task, type TaskAssignee, type TaskChanges } from './tasks';
 
@@ -34,13 +35,14 @@ type WorkspaceData = {
   gitTokenStatus?: Partial<Record<GitProvider, boolean>>;
   viewerId: string;
   members: string[];
-  directory: { ID: string; Name: string; Email: string; Role: string }[];
+  directory: TeamMember[];
+  teamInvites?: TeamInvitation[];
   threadInvitations: { ID: string; ThreadID: string; From: string }[];
   workspace: {
     AgentConnectionEnabled?: boolean;
     Agents?: WorkspaceAgent[];
     OnboardingStep?: 'tools' | 'channels';
-    Role: string; Invite?: string; Messages?: Message[]; Threads?: Thread[];
+    Role: string; Messages?: Message[]; Threads?: Thread[];
     Tasks?: Task[]; Reminders?: Reminder[]; Channels?: Record<string, string>;
   };
 };
@@ -120,6 +122,8 @@ function NewTaskForm({ assignees, busy, notice, submit }: {
 }
 
 type WorkspaceProps = { view: View; threadId?: string; initialMode?: AccountMode };
+type WorkspaceAccessProps = WorkspaceProps & { invitation?: string };
+const teamInviteStorage = 'cowork-team-invite';
 
 function useWorkspaceTheme() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
@@ -136,30 +140,63 @@ function useWorkspaceTheme() {
   return { theme, changeTheme, toggleTheme: () => changeTheme(theme === 'dark' ? 'light' : 'dark') };
 }
 
-export function Workspace(props: WorkspaceProps) {
+export function Workspace({ joiningTeam, ...props }: WorkspaceProps & { joiningTeam?: boolean }) {
+  return joiningTeam ? <InvitedWorkspace {...props} /> : <WorkspaceAccess {...props} />;
+}
+
+function InvitedWorkspace(props: WorkspaceProps) {
+  const [invitation, setInvitation] = useState<string | null>();
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const fromLink = new URLSearchParams(url.hash.slice(1)).get('invite');
+    let token = fromLink;
+    try {
+      if (fromLink !== null) {
+        sessionStorage.setItem(teamInviteStorage, fromLink);
+      } else {
+        token = sessionStorage.getItem(teamInviteStorage);
+      }
+    } catch { /* Continue with the invitation in this tab. */ }
+    if (fromLink !== null) {
+      url.hash = '';
+      window.history.replaceState(window.history.state, '', url);
+    }
+    setInvitation(token && /^team_[a-f0-9]{48}$/.test(token) ? token : null);
+  }, []);
+  if (invitation === undefined) return <main className="workspace-setup"><p role="status">Opening invitation…</p></main>;
+  if (!invitation) return <main className="workspace-setup">
+    <h1>Open your invitation link</h1>
+    <p>Use the link your teammate shared to join their workspace.</p>
+    <Link className={buttonClassName('quiet')} href="/conversations">Go to Cowork</Link>
+  </main>;
+  return <WorkspaceAccess {...props} invitation={invitation} />;
+}
+
+function WorkspaceAccess(props: WorkspaceAccessProps) {
   const mode = useClerkMode();
   if (mode === 'clerk') return <ClerkWorkspace {...props} />;
   if (mode === 'unavailable') return <main className="workspace-setup"><p role="alert">Cowork sign-in is unavailable on this deployment.</p></main>;
   return <WorkspaceContent {...props} />;
 }
 
-function ClerkWorkspace(props: WorkspaceProps) {
+function ClerkWorkspace(props: WorkspaceAccessProps) {
   const { isLoaded, isSignedIn, userId } = useAuth();
   const { signOut } = useClerk();
   const { theme, toggleTheme } = useWorkspaceTheme();
   if (!isLoaded) return <main className="workspace-setup"><p role="status">Loading Cowork…</p></main>;
   if (!isSignedIn) return <>
     <WorkspaceGuestTopbar theme={theme} toggleTheme={toggleTheme} />
-    <main><ClerkSignIn initialMode={props.initialMode} /></main>
+    <main><ClerkSignIn initialMode={props.invitation ? 'signup' : props.initialMode} invitationPath={props.invitation ? teamJoinPath : undefined} /></main>
   </>;
-  return <WorkspaceContent key={userId} {...props} clerkSignOut={() => signOut({ redirectUrl: '/conversations' })} />;
+  return <WorkspaceContent key={userId} {...props} clerkSignOut={() => signOut({ redirectUrl: props.invitation ? teamJoinPath : '/conversations' })} />;
 }
 
-function WorkspaceContent({ view, threadId, initialMode, clerkSignOut }: WorkspaceProps & { clerkSignOut?: () => Promise<void> }) {
+function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOut }: WorkspaceAccessProps & { clerkSignOut?: () => Promise<void> }) {
   const router = useRouter();
   const [openingChat, startChatTransition] = useTransition();
   const [state, setState] = useState<WorkspaceData | null>();
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [joinedTeam, setJoinedTeam] = useState(false);
   const { theme, changeTheme, toggleTheme } = useWorkspaceTheme();
   const [notice, setNotice] = useState('');
   const [taskAnnouncement, setTaskAnnouncement] = useState('');
@@ -228,6 +265,8 @@ function WorkspaceContent({ view, threadId, initialMode, clerkSignOut }: Workspa
   const selectedAgent = agents.find(({ ID }) => ID === current?.AgentID) ?? agents[0];
   const removedAgent = Boolean(current?.AgentID && !agents.some(({ ID }) => ID === current.AgentID));
   const invitations = state?.threadInvitations ?? [];
+  const isOwner = state?.directory.some(({ ID, Role }) => ID === state.viewerId && Role === 'Owner') ?? false;
+  const settingsRestricted = (view === 'settings' || view === 'activity') && !state?.admin;
   const teammates = state?.directory.filter(({ ID }) => ID !== state.viewerId) ?? [];
   const assignees: TaskAssignee[] = [
     ...workspaceAgents.map(({ ID, Name, Role }): TaskAssignee => ({ value: 'agent:' + ID, name: Name, kind: 'agent', role: Role })),
@@ -267,18 +306,42 @@ function WorkspaceContent({ view, threadId, initialMode, clerkSignOut }: Workspa
     return saved;
   }
 
-  if (clerkSignOut && (needsSetup || (state?.admin && workspace?.OnboardingStep))) return (
+  function finishJoining() {
+    if (invitation) {
+      setJoinedTeam(true);
+      try { sessionStorage.removeItem(teamInviteStorage); } catch { /* Storage may be disabled. */ }
+    }
+    router.replace('/conversations');
+  }
+
+  const signOut = clerkSignOut ?? (async () => {
+    await api('logout', {});
+    setState(null);
+    if (!invitation) router.push('/conversations');
+  });
+
+  if (invitation && joinedTeam) return <main className="workspace-setup"><p role="status">Opening your workspace…</p></main>;
+  if (invitation && state) return <main className="workspace-setup">
+    <header><h1>This account already has a workspace</h1><p>Sign out and use the email address your teammate invited.</p></header>
+    {notice && <p role="alert">{notice}</p>}
+    <div className="setup-controls">
+      <Button type="button" disabled={busy} onClick={() => void run(signOut)}>Sign out</Button>
+      <Link className={buttonClassName('quiet')} href="/conversations">Open my workspace</Link>
+    </div>
+  </main>;
+
+  if (clerkSignOut && (needsSetup || (isOwner && workspace?.OnboardingStep))) return (
     <main>
       <header className="setup-session">
         <Button variant="quiet" type="button" disabled={busy} onClick={() => void run(clerkSignOut)}>Sign out</Button>
       </header>
       {notice && <div id="notice" role="alert">{notice}</div>}
-      <WorkspaceOnboarding setup={state ?? undefined} busy={busy} configured={Boolean(state?.agentConnectionHasKey)}
+      <WorkspaceOnboarding setup={state ?? undefined} busy={busy} configured={Boolean(state?.agentConnectionHasKey)} invitation={invitation}
         managed={Boolean(state?.managedConnections)} grants={grants} saveGrants={saveGrants}
         save={(settings) => run(async () => {
           const data = await write('onboarding', settings);
           setNeedsSetup(false);
-          if (!data.workspace.OnboardingStep) router.replace('/conversations');
+          if (invitation || !data.workspace.OnboardingStep) finishJoining();
         })}
       />
     </main>
@@ -288,9 +351,10 @@ function WorkspaceContent({ view, threadId, initialMode, clerkSignOut }: Workspa
 
   return <WorkspaceShell
     page={shellPages[view]} invitationCount={invitations.length} theme={theme} toggleTheme={toggleTheme}
+    canManageSettings={Boolean(state?.admin)}
     account={state ? { name: state.name, initials: initials(state.name), role: state.workspace.Role } : undefined}
     navigate={(page) => router.push('/' + shellRoutes[page])}
-    signOut={() => void run(clerkSignOut ?? (async () => { await api('logout', {}); setState(null); router.push('/conversations'); }))}
+    signOut={() => void run(signOut)}
     search={(query) => {
       const text = query.trim().toLowerCase();
       if (!text) return [];
@@ -310,17 +374,17 @@ function WorkspaceContent({ view, threadId, initialMode, clerkSignOut }: Workspa
           <Button variant="quiet" type="button" onClick={() => void run(clerkSignOut)}>Sign out</Button>
         </div>
       </div>}
-      {showLegacyAuth && <AuthForm initialMode={initialMode} busy={busy} notice={notice} clearNotice={() => setNotice('')}
-        submit={(mode, data) => void run(async () => { await write(mode, data); })} />}
+      {showLegacyAuth && <AuthForm initialMode={initialMode} invitation={invitation} busy={busy} notice={notice} clearNotice={() => setNotice('')}
+        submit={(mode, data) => void run(async () => { await write(mode, data); if (invitation) finishJoining(); })} />}
       {state && workspace && <section id="workspace">
         <header className="workspace-header">
-          <div><h1>{current?.Title || titles[view]}</h1>{threadId === undefined && <p className="workspace-page-description">{descriptions[view]}</p>}{current && state.members.length > 1 && <span id="chat-members-count">{state.members.length} workspace members</span>}</div>
+          <div><h1>{current?.Title || titles[view]}</h1>{threadId === undefined && !settingsRestricted && <p className="workspace-page-description">{descriptions[view]}</p>}{current && state.members.length > 1 && <span id="chat-members-count">{state.members.length} workspace members</span>}</div>
           <div className="flex flex-wrap justify-end gap-2">
             {view === 'conversations' && threadId === undefined && <NewChatMenu agents={workspaceAgents} busy={busy} opening={openingChat} onChoose={startChat} />}
             {view === 'conversations' && threadId !== undefined && <Button variant="quiet" onClick={() => router.push('/conversations')}>All conversations</Button>}
             {current && !current.TelegramTopic && !current.Slack && <Button onClick={() => { setInviteMode('email'); setModal('invite'); }}><UserPlusIcon className="size-4" aria-hidden="true" /> Invite people</Button>}
             {view === 'tasks' && <Button onClick={() => { setNotice(''); setModal('task'); }}><PlusIcon className="size-4" aria-hidden="true" /> New task</Button>}
-            {view === 'activity' && <Link className={buttonClassName('quiet')} href="/settings?section=agent-connection">
+            {view === 'activity' && state.admin && <Link className={buttonClassName('quiet')} href="/settings?section=agent-connection">
               <ArrowLeftIcon className="size-4" aria-hidden="true" /> Back to settings
             </Link>}
           </div>
@@ -364,19 +428,39 @@ function WorkspaceContent({ view, threadId, initialMode, clerkSignOut }: Workspa
           select={setSelectedDay} add={() => setModal('reminder')}
           complete={(id) => void run(async () => { await write('reminder/done', { ID: id }); })} /></section>}
         {view === 'drive' && <SharedDrive owner={state.admin} />}
-        {view === 'activity' && <div className="page">
-          {state.admin && state.managedConnections ? <ConnectionActivity /> : <p className="panel p-4">
-            {state.managedConnections ? 'Workspace owners can view activity.' : 'Activity is available when managed Agent Connections are enabled.'}
+        {settingsRestricted && <div className="page"><p className="panel p-4">Workspace administrator access is required.</p></div>}
+        {view === 'activity' && state.admin && <div className="page">
+          {isOwner && state.managedConnections ? <ConnectionActivity /> : <p className="panel p-4">
+            {state.managedConnections ? 'The workspace owner can view activity for their connected accounts.' : 'Activity is available when managed Agent Connections are enabled.'}
           </p>}
         </div>}
-        {view === 'settings' && <section className="page"><Settings theme={theme} members={state.directory} owner={state.admin}
+        {view === 'settings' && state.admin && <section className="page"><Settings theme={theme} members={state.directory} owner={state.admin}
+          viewerId={state.viewerId} teamInvites={state.teamInvites ?? []}
+          createInvite={async (Email, Role) => {
+            let created: TeamInvitationResult | undefined;
+            await run(async () => {
+              const result = await api<TeamInvitationResult>('team/invite', { Email, Role });
+              created = result;
+              const { invites } = result;
+              setState((current) => current && { ...current, teamInvites: invites });
+            });
+            return created;
+          }}
+          revokeInvite={(ID) => run(async () => {
+            const { invites } = await api<{ invites: TeamInvitation[] }>('team/invite/revoke', { ID });
+            setState((current) => current && { ...current, teamInvites: invites });
+          })}
+          changeRole={(ID, Role) => void run(async () => {
+            await write('team/role', { ID, Role });
+            setNotice('Team role updated.');
+          })}
           agentMemories={state.agentMemories ?? {}}
           saveAgentMemory={(memory, onError) => run(async () => { await write('agent/memory', memory); }, onError)}
           agents={workspaceAgents} busy={busy} addAgent={(settings, onError) => run(async () => { await write('agent/add', settings); }, onError)}
           updateAgent={(settings, onError) => run(async () => { await write('agent/update', settings); }, onError)}
           removeAgent={(id, onError) => run(async () => { await write('agent/remove', { ID: id }); }, onError)}
-          invite={workspace.Invite || ''} channels={workspace.Channels ?? {}} changeTheme={changeTheme} announce={setNotice}
-          managedConnections={state.managedConnections ? { agents: managedAgents, grants, busy, saveGrants } : undefined}
+          channels={workspace.Channels ?? {}} changeTheme={changeTheme}
+          managedConnections={state.managedConnections && isOwner ? { agents: managedAgents, grants, busy, saveGrants } : undefined}
           agentConnection={{ enabled: Boolean(workspace.AgentConnectionEnabled), hasKey: Boolean(state.agentConnectionHasKey) }}
           saveAgentConnection={(settings) => run(async () => {
             await write('agent-connection', settings);

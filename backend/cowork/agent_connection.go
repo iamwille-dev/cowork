@@ -10,8 +10,7 @@ import (
 var agentConnectionKeyPattern = regexp.MustCompile(`^ellie_agent_[A-Za-z0-9_-]{16,256}$`)
 
 func updateAgentConnection(w http.ResponseWriter, r *http.Request, d *database, account Account, space *Workspace) {
-	if account.ID != space.Owner {
-		fail(w, 403, "Workspace owner access required.")
+	if !requireWorkspaceAdmin(w, space, account) {
 		return
 	}
 	var input struct {

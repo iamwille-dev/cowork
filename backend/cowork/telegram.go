@@ -211,8 +211,7 @@ func telegramAgentSettings(d *database, workspace string) map[string]struct{ Use
 var telegramTokenPattern = regexp.MustCompile(`^[0-9]{1,20}:[A-Za-z0-9_-]{20,100}$`)
 
 func updateTelegramBot(w http.ResponseWriter, r *http.Request, d *database, account Account, space *Workspace) {
-	if account.ID != space.Owner {
-		fail(w, 403, "Workspace owner access required.")
+	if !requireWorkspaceAdmin(w, space, account) {
 		return
 	}
 	var input struct {

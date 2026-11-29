@@ -43,6 +43,10 @@ func TestClerkOnboarding(t *testing.T) {
 			w.Write([]byte(`{"id":"user_new","first_name":"Nora","primary_email_address_id":"ev1","email_addresses":[{"id":"ev1","email_address":"nora@example.test","verification":{"status":"verified"}}]}`))
 		case "/users/user_existing":
 			w.Write([]byte(`{"id":"user_existing","first_name":"Kim","primary_email_address_id":"ev2","email_addresses":[{"id":"ev2","email_address":"kim@example.test","verification":{"status":"verified"}}]}`))
+		case "/users/user_invited":
+			w.Write([]byte(`{"id":"user_invited","first_name":"Lina","primary_email_address_id":"ev3","email_addresses":[{"id":"ev3","email_address":"lina@example.test","verification":{"status":"verified"}}]}`))
+		case "/users/user_unverified":
+			w.Write([]byte(`{"id":"user_unverified","first_name":"Lina","primary_email_address_id":"ev3","email_addresses":[{"id":"ev3","email_address":"lina@example.test","verification":{"status":"unverified"}}]}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -136,4 +140,21 @@ func TestClerkOnboarding(t *testing.T) {
 	if !strings.Contains(linked.Body.String(), old.Workspace) || !strings.Contains(linked.Body.String(), old.ID) {
 		t.Fatal("legacy account did not retain its workspace and account IDs")
 	}
+	invitation := request("POST", "/api/team/invite", `{"Email":"lina@example.test","Role":"Member"}`, session, http.StatusCreated)
+	var grant struct{ Token string }
+	if err := json.Unmarshal(invitation.Body.Bytes(), &grant); err != nil {
+		t.Fatal(err)
+	}
+	join := `{"Invite":"` + grant.Token + `"}`
+	request("POST", "/api/onboarding", join, existing, http.StatusConflict)
+	request("POST", "/api/onboarding", join, token("user_unverified", origin), http.StatusForbidden)
+	invited := token("user_invited", origin)
+	joined := request("POST", "/api/onboarding", join, invited, http.StatusOK)
+	if !strings.Contains(joined.Body.String(), newAccount.Workspace) || !strings.Contains(joined.Body.String(), `"admin":false`) {
+		t.Fatal("invited Clerk user should join the original workspace as a member")
+	}
+	if joined.Header().Get("X-Cowork-Team-Inviter") != base64.RawURLEncoding.EncodeToString([]byte("nora@example.test")) {
+		t.Fatal("the inviter should be notified when the Clerk user joins")
+	}
+	request("POST", "/api/team/invite", `{}`, invited, http.StatusForbidden)
 }

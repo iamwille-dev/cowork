@@ -33,8 +33,7 @@ func unlockGitTokens(workspaceID string, stored map[string]string) (map[string]s
 }
 
 func updateGitToken(w http.ResponseWriter, r *http.Request, d *database, account Account, space *Workspace) {
-	if account.ID != space.Owner {
-		fail(w, 403, "Workspace owner access required.")
+	if !requireWorkspaceAdmin(w, space, account) {
 		return
 	}
 	var input struct {

@@ -8,8 +8,7 @@ import (
 )
 
 func mayManageWorkspaceAgents(w http.ResponseWriter, account Account, space *Workspace) bool {
-	if account.ID != space.Owner {
-		fail(w, http.StatusForbidden, "Workspace owner access required.")
+	if !requireWorkspaceAdmin(w, space, account) {
 		return false
 	}
 	if space.OnboardingStep != "" {

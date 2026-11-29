@@ -1,6 +1,7 @@
 import { after, type NextRequest } from 'next/server';
 import { appLink, emailConfig, sendEmail } from '../../lib/email';
 import { welcomeEmail } from '../../lib/welcome-email';
+import { notifyTeamInviter } from '../../lib/team-email';
 
 async function onboarding(request: NextRequest) {
   if (process.env.COWORK_AUTH !== 'clerk') return Response.json({ error: 'Clerk is unavailable.' }, { status: 503 });
@@ -24,6 +25,7 @@ async function onboarding(request: NextRequest) {
       name: string; viewerId: string; workspace: { Role: string }; directory: { ID: string; Email: string }[];
     };
     const email = account.directory.find(({ ID }) => ID === account.viewerId)?.Email;
+    if (email) notifyTeamInviter(result.headers, { name: account.name, email }, request.nextUrl.origin);
     const config = emailConfig();
     const link = appLink('/conversations', request.nextUrl.origin);
     if (config && email && link) {

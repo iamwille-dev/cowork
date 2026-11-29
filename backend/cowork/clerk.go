@@ -185,8 +185,7 @@ type workspaceAgent struct {
 var providerConnectionID = regexp.MustCompile(`^[a-zA-Z0-9_-]{30,80}$`)
 
 func updateAgentGrants(w http.ResponseWriter, r *http.Request, d *database, account Account, space *Workspace) {
-	if account.ID != space.Owner {
-		fail(w, http.StatusForbidden, "Workspace owner access required.")
+	if !requireWorkspaceAdmin(w, space, account) {
 		return
 	}
 	var input struct{ Grants map[string][]string }
@@ -232,6 +231,11 @@ func onboardingAPI(w http.ResponseWriter, r *http.Request, d *database, profile 
 		return
 	}
 	account, exists := accountForClerk(d, profile.ID)
+	var inviter string
+	if exists && input.Invite != "" {
+		fail(w, http.StatusConflict, "This account already has a Cowork workspace.")
+		return
+	}
 	if !exists {
 		legacy, existing := d.Accounts[profile.Email]
 		// Clerk's server-managed external ID preserves ownership if imported users change email.
@@ -248,6 +252,10 @@ func onboardingAPI(w http.ResponseWriter, r *http.Request, d *database, profile 
 			}
 		}
 		if existing {
+			if input.Invite != "" {
+				fail(w, http.StatusConflict, "This account already has a Cowork workspace.")
+				return
+			}
 			if r.Method == http.MethodPost {
 				linkClerkAccount(w, d, profile, legacy, input.Password)
 			} else {
@@ -260,15 +268,10 @@ func onboardingAPI(w http.ResponseWriter, r *http.Request, d *database, profile 
 			return
 		}
 		account = Account{ID: key(), Name: profile.Name, Email: profile.Email, ClerkID: profile.ID}
-		if invite := strings.TrimSpace(input.Invite); invite != "" {
-			for _, space := range d.Workspaces {
-				if space.Invite == invite {
-					account.Workspace = space.ID
-					break
-				}
-			}
-			if account.Workspace == "" {
-				fail(w, http.StatusBadRequest, "That workspace invite is invalid.")
+		if input.Invite != "" {
+			var joined bool
+			if joined, inviter = joinInvitedWorkspace(d, &account, input.Invite, time.Now()); !joined {
+				fail(w, http.StatusBadRequest, invalidTeamInvitation)
 				return
 			}
 		} else {
@@ -279,7 +282,7 @@ func onboardingAPI(w http.ResponseWriter, r *http.Request, d *database, profile 
 			}
 			account.Workspace = key()
 			d.Workspaces[account.Workspace] = &Workspace{
-				ID: account.Workspace, Role: agents[0].Role, Owner: account.ID, Invite: key(),
+				ID: account.Workspace, Role: agents[0].Role, Owner: account.ID,
 				Agents: agents, OnboardingStep: "tools", Channels: map[string]string{},
 			}
 		}
@@ -313,6 +316,7 @@ func onboardingAPI(w http.ResponseWriter, r *http.Request, d *database, profile 
 	}
 	if !exists && r.Method == http.MethodPost {
 		w.Header().Set("X-Cowork-New-Account", "1")
+		setTeamJoinNotification(w, inviter)
 	}
 	view(w, d, account)
 }

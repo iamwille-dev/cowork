@@ -24,6 +24,7 @@ import (
 type Account struct {
 	ID, Name, Email, Salt, Password, Workspace string
 	ClerkID                                    string `json:",omitempty"`
+	WorkspaceAdmin                             bool   `json:",omitempty"`
 }
 type Message struct {
 	Author, Text    string
@@ -81,6 +82,7 @@ type ThreadInvite struct {
 type memberInfo struct{ ID, Name, Email, Role string }
 type Workspace struct {
 	ID, Role, Owner, Invite string
+	TeamInvitations         map[string]teamInvitation `json:",omitempty"`
 	Messages                []Message
 	Invitations             []ThreadInvite `json:",omitempty"`
 	Threads                 []Thread       `json:",omitempty"`
@@ -150,24 +152,26 @@ func view(w http.ResponseWriter, d *database, a Account) {
 		}
 	}
 	space.Invitations = nil
+	space.TeamInvitations = nil
 	space.RemovedAgentRoles = nil
 	for _, member := range d.Accounts {
 		if member.Workspace == space.ID {
 			members = append(members, member.Name)
-			role := "Member"
-			if member.ID == space.Owner {
-				role = "Owner"
-			}
-			directory = append(directory, memberInfo{member.ID, member.Name, member.Email, role})
+			directory = append(directory, memberInfo{member.ID, member.Name, member.Email, space.memberRole(member)})
 		}
 	}
 	sort.Slice(directory, func(i, j int) bool { return directory[i].Email < directory[j].Email })
 	sort.Strings(members)
 	isOwner := space.Owner == a.ID
+	admin := space.canManage(a)
+	var invites []teamInvitationView
+	if admin {
+		invites = teamInvitations(d.Workspaces[a.Workspace], time.Now())
+	}
 	if !isOwner {
 		space.Invite = ""
 	}
-	jsonReply(w, 200, map[string]any{"name": a.Name, "admin": isOwner, "workspace": space, "members": members, "directory": directory, "viewerId": a.ID, "threadInvitations": invitations, "agentMemories": agentMemories, "gitTokenStatus": gitTokenStatus(d.GitTokens[space.ID]), "telegramBot": d.TelegramBots[space.ID].Username, "telegramAgents": telegramAgentSettings(d, space.ID), "agentConnectionHasKey": isOwner && d.AgentConnectionKeys[space.ID] != "", "managedConnections": clerkEnabled() && os.Getenv("AGENT_CONNECTIONS_ENABLED") == "1"})
+	jsonReply(w, 200, map[string]any{"name": a.Name, "admin": admin, "workspace": space, "members": members, "directory": directory, "viewerId": a.ID, "threadInvitations": invitations, "teamInvites": invites, "agentMemories": agentMemories, "gitTokenStatus": gitTokenStatus(d.GitTokens[space.ID]), "telegramBot": d.TelegramBots[space.ID].Username, "telegramAgents": telegramAgentSettings(d, space.ID), "agentConnectionHasKey": admin && d.AgentConnectionKeys[space.ID] != "", "managedConnections": clerkEnabled() && os.Getenv("AGENT_CONNECTIONS_ENABLED") == "1"})
 }
 
 type credentials struct{ Name, Email, Password, Role, Invite string }
@@ -179,6 +183,7 @@ func authenticate(w http.ResponseWriter, r *http.Request, d *database, action st
 	}
 	email := strings.ToLower(strings.TrimSpace(input.Email))
 	account, exists := d.Accounts[email]
+	var inviter string
 	if action == "signup" {
 		input.Name = strings.TrimSpace(input.Name)
 		if exists || !strings.Contains(email, "@") || len(email) > 254 || len(input.Name) < 1 || len(input.Name) > 80 || len(input.Password) < 8 || len(input.Password) > 128 {
@@ -188,14 +193,9 @@ func authenticate(w http.ResponseWriter, r *http.Request, d *database, action st
 		account = Account{ID: key(), Name: input.Name, Email: email, Salt: key()}
 		account.Password = digest(input.Password, account.Salt)
 		if input.Invite != "" {
-			for _, space := range d.Workspaces {
-				if space.Invite == strings.TrimSpace(input.Invite) {
-					account.Workspace = space.ID
-					break
-				}
-			}
-			if account.Workspace == "" {
-				fail(w, 400, "That workspace invite is invalid.")
+			var joined bool
+			if joined, inviter = joinInvitedWorkspace(d, &account, input.Invite, time.Now()); !joined {
+				fail(w, 400, invalidTeamInvitation)
 				return
 			}
 		} else {
@@ -204,7 +204,7 @@ func authenticate(w http.ResponseWriter, r *http.Request, d *database, action st
 				return
 			}
 			account.Workspace = key()
-			d.Workspaces[account.Workspace] = &Workspace{ID: account.Workspace, Role: input.Role, Owner: account.ID, Invite: key(), Channels: map[string]string{}}
+			d.Workspaces[account.Workspace] = &Workspace{ID: account.Workspace, Role: input.Role, Owner: account.ID, Channels: map[string]string{}}
 		}
 		d.Accounts[email] = account
 	} else if len(input.Password) > 128 || !exists || subtle.ConstantTimeCompare([]byte(account.Password), []byte(digest(input.Password, account.Salt))) != 1 {
@@ -219,6 +219,7 @@ func authenticate(w http.ResponseWriter, r *http.Request, d *database, action st
 		return
 	}
 	session(w, token, 0)
+	setTeamJoinNotification(w, inviter)
 	view(w, d, account)
 }
 
@@ -362,6 +363,11 @@ func API(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	space := d.Workspaces[account.Workspace]
+	switch route {
+	case "team/invite", "team/invite/revoke", "team/invite/sent", "team/role":
+		teamAPI(w, r, d, account, space, route)
+		return
+	}
 	if action, ok := strings.CutPrefix(route, "drive/"); ok {
 		mutex.Unlock()
 		defer mutex.Lock()
@@ -381,7 +387,7 @@ func API(w http.ResponseWriter, r *http.Request) {
 					agents = append(agents, slackAgentSummary{agent.ID, agent.Role, agent.Name})
 				}
 			}
-			jsonReply(w, 200, map[string]any{"id": space.ID, "role": space.Role, "owner": space.Owner == account.ID, "agents": agents})
+			jsonReply(w, 200, map[string]any{"id": space.ID, "role": space.Role, "owner": space.canManage(account), "agents": agents})
 			return
 		}
 		if route == "chat-session" {
@@ -547,8 +553,7 @@ func API(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "integration":
-		if account.ID != space.Owner {
-			fail(w, 403, "Workspace owner access required.")
+		if !requireWorkspaceAdmin(w, space, account) {
 			return
 		}
 		if input.Channel != "Slack" && input.Channel != "WhatsApp" {
@@ -694,7 +699,10 @@ func runAgent(w http.ResponseWriter, r *http.Request, d *database, a Account, sp
 			if memoryErr == nil {
 				memoryErr = space.replaceAgentMemory(a.ID, agent.ID, memory.Revision, items)
 			}
-			confirmation := "Agent memory updated. View it in Settings → Agents."
+			confirmation := "Agent memory updated."
+			if space.canManage(a) {
+				confirmation += " View it in Settings → Agents."
+			}
 			if memoryErr != nil {
 				confirmation = memoryErr.Error()
 			}

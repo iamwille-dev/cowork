@@ -197,8 +197,8 @@ func useDrive(w http.ResponseWriter, r *http.Request, space *Workspace, actor dr
 		return
 	}
 	if action == "activity" {
-		if space.Owner != actor.ID || actor.Source != "member" {
-			fail(w, 403, "Workspace owner access required.")
+		if !space.canManage(actor.Account) || actor.Source != "member" {
+			fail(w, 403, "Workspace administrator access required.")
 			return
 		}
 		events, err := driveLog(ctx, db, actor, input.Page)

@@ -19,6 +19,7 @@ const navigation = [
 type ShellProps = {
   page: string;
   invitationCount: number;
+  canManageSettings: boolean;
   theme: 'dark' | 'light';
   account?: { name: string; initials: string; role: string };
   navigate: (page: string) => void;
@@ -49,7 +50,7 @@ export function WorkspaceGuestTopbar(props: ThemeControls) {
   </header>;
 }
 
-function SidebarNavigation({ account, page, invitationCount, navigate }: ShellProps) {
+function SidebarNavigation({ account, page, invitationCount, canManageSettings, navigate }: ShellProps) {
   return (
     <div className="shell-sidebar-content flex grow flex-col gap-y-5 overflow-y-auto px-4 pb-4">
       <div className="flex h-16 shrink-0 items-center px-1"><Brand /></div>
@@ -80,12 +81,12 @@ function SidebarNavigation({ account, page, invitationCount, navigate }: ShellPr
                 <span className="truncate">{account.role}</span>
               </div>
             </li>
-            <li className="mt-auto">
+            {canManageSettings && <li className="mt-auto">
               <button type="button" onClick={() => navigate('admin')} aria-current={page === 'admin' ? 'page' : undefined}
                 className="shell-nav-item flex w-full items-center gap-x-2.5 px-3 py-1.5 text-left text-sm font-semibold">
                 <Cog6ToothIcon aria-hidden="true" className="size-6 shrink-0" /> Settings
               </button>
-            </li>
+            </li>}
           </ul>
         </nav>
       )}
@@ -160,7 +161,7 @@ export function WorkspaceShell(props: ShellProps) {
                 <ChevronDownIcon aria-hidden="true" className="shell-chevron hidden size-5 sm:block" />
               </MenuButton>
               <MenuItems transition className="shell-account-menu absolute right-0 z-10 mt-2.5 w-40 origin-top-right rounded-md border py-1.5 shadow-lg transition data-closed:scale-95 data-closed:opacity-0">
-                <MenuItem><button type="button" onClick={() => navigate('admin')}>Workspace settings</button></MenuItem>
+                {props.canManageSettings && <MenuItem><button type="button" onClick={() => navigate('admin')}>Workspace settings</button></MenuItem>}
                 <MenuItem><button type="button" onClick={() => { setSidebarOpen(false); signOut(); }}>Sign out</button></MenuItem>
               </MenuItems>
             </Menu>

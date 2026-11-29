@@ -18,7 +18,7 @@ type Setup = {
   NewWorkspace?: boolean;
 };
 
-export function WorkspaceOnboarding<T extends Setup>({ setup, busy, save, configured, managed, grants, saveGrants }: {
+export function WorkspaceOnboarding<T extends Setup>({ setup, busy, save, configured, managed, grants, saveGrants, invitation }: {
   setup?: T;
   busy: boolean;
   save: (input: object) => Promise<boolean>;
@@ -26,6 +26,7 @@ export function WorkspaceOnboarding<T extends Setup>({ setup, busy, save, config
   managed: boolean;
   grants: AgentGrants;
   saveGrants: (value: AgentGrants) => void;
+  invitation?: string;
 }) {
   const [entry, setEntry] = useState<Setup>();
   const [lookupError, setLookupError] = useState('');
@@ -88,6 +89,11 @@ export function WorkspaceOnboarding<T extends Setup>({ setup, busy, save, config
       <p role="alert">{lookupError}</p>
       <Button variant="quiet" type="button" onClick={() => setAttempt((value) => value + 1)}>Try again</Button>
     </> : <p role="status">Loading workspace setup…</p>}
+  </section>;
+
+  if (!setup && entry?.LinkRequired && invitation) return <section className="workspace-setup">
+    <h1>This account already has a workspace</h1>
+    <p>Sign out and use the email address your teammate invited.</p>
   </section>;
 
   if (!setup && entry?.LinkRequired) return (
@@ -182,6 +188,13 @@ export function WorkspaceOnboarding<T extends Setup>({ setup, busy, save, config
       </footer>
     </section>
   );
+
+  if (invitation) return <section className="workspace-setup">
+    <header><h1>Join your workspace</h1><p>Accept the invitation to start working with your team.</p></header>
+    <div className="setup-controls">
+      <Button type="button" disabled={busy} onClick={() => void save({ Invite: invitation })}>Join workspace</Button>
+    </div>
+  </section>;
 
   if (join) return (
     <section className="workspace-setup">

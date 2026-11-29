@@ -55,7 +55,7 @@ export function CoworkAuth({ publishableKey, enabled, children }: {
   );
 }
 
-export function ClerkSignIn({ initialMode = 'login' }: { initialMode?: AccountMode }) {
+export function ClerkSignIn({ initialMode = 'login', invitationPath }: { initialMode?: AccountMode; invitationPath?: string }) {
   const [mode, setMode] = useState(initialMode);
   const signup = mode === 'signup';
   const widget = useRef<HTMLDivElement>(null);
@@ -71,7 +71,7 @@ export function ClerkSignIn({ initialMode = 'login' }: { initialMode?: AccountMo
   function changeMode() {
     const url = new URL(window.location.href);
     url.hash = '';
-    if (url.pathname === '/conversations') {
+    if (!invitationPath && url.pathname === '/conversations') {
       if (signup) url.searchParams.delete('signup');
       else url.searchParams.set('signup', '1');
     }
@@ -82,8 +82,9 @@ export function ClerkSignIn({ initialMode = 'login' }: { initialMode?: AccountMo
 
   return <AccountAccess>
     <div className={styles.clerkWidget} ref={widget} role="group" aria-label={label} tabIndex={-1}>
-      {signup ? <SignUp appearance={accountAppearance} routing="hash" fallbackRedirectUrl="/conversations" fallback={fallback} />
-        : <SignIn appearance={accountAppearance} routing="hash" fallbackRedirectUrl="/conversations" fallback={fallback} />}
+      {invitationPath && <p className="mb-3 text-sm">Use the email address your teammate invited.</p>}
+      {signup ? <SignUp appearance={accountAppearance} routing="hash" fallbackRedirectUrl="/conversations" forceRedirectUrl={invitationPath} fallback={fallback} />
+        : <SignIn appearance={accountAppearance} routing="hash" fallbackRedirectUrl="/conversations" forceRedirectUrl={invitationPath} fallback={fallback} />}
     </div>
     <AccountModeSwitch signup={signup} onSwitch={changeMode} />
   </AccountAccess>;

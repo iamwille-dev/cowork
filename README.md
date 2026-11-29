@@ -43,7 +43,15 @@ For local agent and workflow development, run `npm run dev` from the project roo
 
 Set `COWORK_AUTH=clerk`, `COWORK_PUBLIC_URL`, `COWORK_CLERK_ISSUER`, `CLERK_PUBLISHABLE_KEY`, and `CLERK_SECRET_KEY` in the runtime environment shared by Next.js and Encore. For local development, use `COWORK_PUBLIC_URL=http://localhost:4400` and open that exact origin. Set up email verification on the Clerk instance. Use the same instance as the standalone Agent Connections deployment to preserve its user IDs and access grants.
 
-New users choose and name one or more agents, optionally connect tools, and choose where to work. Users with a Cowork invite code can join their teammate's workspace after signing in. Existing users link their Clerk sign-in to their Cowork account by confirming their previous password. Imported Clerk users whose server-managed `external_id` is their Cowork account ID can confirm the link after signing in. Both flows retain the existing workspace and account IDs. Guest invitation links continue to work independently. Leaving `COWORK_AUTH` unset retains the legacy sign-in path while preparing the migration.
+New users choose and name one or more agents, optionally connect tools, and choose where to work. Invited users sign in with the verified email address on their invitation to join an existing workspace. Existing users link their Clerk sign-in to their Cowork account by confirming their previous password. Imported Clerk users whose server-managed `external_id` is their Cowork account ID can confirm the link after signing in. Both flows retain the existing workspace and account IDs. Guest invitation links continue to work independently. Leaving `COWORK_AUTH` unset retains the legacy sign-in path while preparing the migration.
+
+## Teams
+
+In **Settings → Team**, enter a teammate’s email address, choose a role, and send the invitation. Cowork emails them a single-use link that expires after seven days and emails the sender when the teammate joins. The same page lists current team members and invitation status. Administrators can resend or revoke pending invitations and change another teammate’s role. Members can use conversations, tasks, reminders, and Drive. Administrators can also manage workspace settings and team access. The person who created the workspace keeps the Owner role and manages their connected provider accounts.
+
+Team emails use the same [Amazon SES configuration](#invite-a-guest-to-a-conversation) as conversation invitations. When Cowork cannot confirm that SES accepted an invitation email, the team page shows the status and lets an administrator resend it or copy the link.
+
+Each Cowork account belongs to one workspace. Previously issued workspace codes grant Member access during signup.
 
 ## Move Agent Connections into Cowork
 
@@ -75,7 +83,7 @@ Keep using the original `AGENT_CONNECTION_ENCRYPTION_KEY` or the original `.cowo
 1. Create an account with the Developer role.
 2. Assign a task with a title and brief, leave the repository blank, and enable the screenshot option.
 3. Open the sandbox preview from the Developer reply or task review. The built-in runner saves the implemented HTML and a Chromium screenshot with the task.
-4. To try a shared conversation, copy the invite code from Workspace settings and use it during account creation in a second browser profile.
+4. To try a shared conversation, send a Member invitation under **Settings → Team**. Open the email link in a second browser profile and join with the invited email address.
 
 ## Configure OpenRouter
 

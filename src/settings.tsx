@@ -6,12 +6,14 @@ import { channelAgents, channelAgentIds, type ChannelAgent } from './mastra/chan
 import { api } from './app/components/api';
 import { ManagedConnections, type AgentGrants } from './app/components/managed-connections';
 import { SettingsAgents } from './app/components/settings-agents';
+import { MemberList, TeamInvitations } from './app/components/settings-team';
+import type { TeamInvitation, TeamInvitationResult, TeamMember, TeamRole } from './app/lib/team';
 import type { AgentMemory, AgentMemoryUpdate, AgentSetup, AgentUpdate, WorkspaceAgent } from './app/lib/workspace-agents';
 
 const sections = [
   { id: 'appearance', title: 'Appearance' },
   { id: 'agents', title: 'Agents' },
-  { id: 'members', title: 'Members' },
+  { id: 'members', title: 'Team' },
   { id: 'channels', title: 'Messaging channels' },
   { id: 'agent-connection', title: 'Agent Connection' },
   { id: 'git-tokens', title: 'Git tokens' },
@@ -23,7 +25,12 @@ type Theme = 'light' | 'dark';
 
 type SettingsProps = {
   theme: Theme;
-  members: { ID: string; Name: string; Email: string; Role: string }[];
+  members: TeamMember[];
+  viewerId: string;
+  teamInvites: TeamInvitation[];
+  createInvite: (email: string, role: TeamRole) => Promise<TeamInvitationResult | undefined>;
+  revokeInvite: (id: string) => Promise<boolean>;
+  changeRole: (id: string, role: TeamRole) => void;
   owner: boolean;
   agents: WorkspaceAgent[];
   agentMemories: Record<string, AgentMemory>;
@@ -32,7 +39,6 @@ type SettingsProps = {
   addAgent: (input: AgentSetup, onError: (message: string) => void) => Promise<boolean>;
   updateAgent: (input: AgentUpdate, onError: (message: string) => void) => Promise<boolean>;
   removeAgent: (id: string, onError: (message: string) => void) => Promise<boolean>;
-  invite: string;
   channels: Partial<Record<'WhatsApp' | 'Telegram', string>>;
   changeTheme: (theme: Theme) => void;
   saveChannel: (provider: 'WhatsApp', destination: string, button: HTMLButtonElement) => void;
@@ -41,7 +47,6 @@ type SettingsProps = {
   saveAgentConnection: (settings: { Enabled: boolean; Key?: string; RemoveKey?: boolean }) => Promise<boolean>;
   gitTokenStatus: Partial<Record<GitProvider, boolean>>;
   saveGitToken: (settings: { Provider: GitProvider; Token?: string; Remove?: boolean }) => Promise<boolean>;
-  announce: (message: string) => void;
 };
 
 function SettingsSection({ title, description, children }: { title: string; description: string; children: ReactNode }) {
@@ -84,51 +89,6 @@ function ThemeOptions({ theme, changeTheme }: Pick<SettingsProps, 'theme' | 'cha
           <strong>{choice === 'light' ? 'Light' : 'Dark'}</strong>
         </button>
       ))}
-    </div>
-  );
-}
-
-function MemberList({ members }: Pick<SettingsProps, 'members'>) {
-  return (
-    <ul role="list" className="settings-member-list overflow-hidden rounded-xl border">
-      {[...members].sort((a, b) => a.Name.localeCompare(b.Name) || a.Email.localeCompare(b.Email)).map((member) => {
-        const initials = member.Name.trim().split(/\s+/).slice(0, 2).map((word) => Array.from(word)[0] ?? '').join('').toUpperCase();
-        return (
-          <li key={member.ID} className="relative flex items-center justify-between gap-x-4 px-4 py-4 sm:gap-x-6 sm:px-6">
-            <div className="flex min-w-0 items-center gap-x-4">
-              <span className="avatar settings-member-avatar" aria-hidden="true">{initials}</span>
-              <div className="min-w-0 flex-auto">
-                <strong className="block truncate text-sm/6">{member.Name}</strong>
-                <a className="settings-member-email block truncate text-xs/5 hover:underline" href={`mailto:${encodeURIComponent(member.Email).replace('%40', '@')}`}>{member.Email}</a>
-              </div>
-            </div>
-            <span className="settings-member-role shrink-0 text-sm/6">{member.Role}</span>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-
-function InviteCode({ invite, announce }: Pick<SettingsProps, 'invite' | 'announce'>) {
-  const input = useRef<HTMLInputElement>(null);
-  async function copyCode() {
-    try {
-      await navigator.clipboard.writeText(invite);
-      announce('Invite code copied.');
-    } catch {
-      input.current?.focus();
-      input.current?.select();
-      announce('The invite code is selected and ready to copy.');
-    }
-  }
-  return (
-    <div className="flex flex-wrap items-end gap-3">
-      <label className="min-w-0 flex-1" htmlFor="invite-code">
-        Workspace invite code
-        <Input id="invite-code" ref={input} value={invite} readOnly />
-      </label>
-      <Button variant="quiet" type="button" onClick={copyCode}>Copy code</Button>
     </div>
   );
 }
@@ -492,13 +452,12 @@ export function Settings(props: SettingsProps) {
         {active === 'members' && (
           <>
             <SettingsSection title="Workspace members" description="People who can chat with your agent and access workspace tasks and reminders.">
-              <MemberList members={props.members} />
+              <MemberList members={props.members} viewerId={props.viewerId} busy={props.busy} changeRole={props.changeRole} />
             </SettingsSection>
-            {props.owner && props.invite && (
-              <SettingsSection title="Invite teammates" description="Share this code with teammates so they can join during signup.">
-                <InviteCode invite={props.invite} announce={props.announce} />
-              </SettingsSection>
-            )}
+            <SettingsSection title="Invite teammates" description="Email a single-use link to join your workspace. The link expires in seven days.">
+              <TeamInvitations invitations={props.teamInvites} busy={props.busy}
+                createInvite={props.createInvite} revokeInvite={props.revokeInvite} />
+            </SettingsSection>
           </>
         )}
         {active === 'agent-connection' && (
@@ -523,7 +482,7 @@ export function Settings(props: SettingsProps) {
         )}
         {active === 'git-tokens' && (
           <>
-            <SettingsIntro title="Git provider access" description="Workspace owners manage these tokens. Workspace members can ask the agent to read repositories the tokens can access in conversations without guests. Use tokens with read-only repository access." />
+            <SettingsIntro title="Git provider access" description="Workspace administrators manage these tokens. Workspace members can ask the agent to read repositories the tokens can access in conversations without guests. Use tokens with read-only repository access." />
             {(['github', 'gitlab'] as const).map((provider) => (
               <SettingsGroup key={provider} id={`${provider}-token-settings`} title={gitProviders[provider]}>
                 <GitTokenForm provider={provider} configured={Boolean(props.gitTokenStatus[provider])}

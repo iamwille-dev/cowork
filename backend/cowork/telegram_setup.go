@@ -110,7 +110,7 @@ func viewTelegramConnection(w http.ResponseWriter, d *database, account Account,
 	bot := d.TelegramBots[telegramBotKey(space.ID, binding)]
 	connected := bot.Username != "" && telegramGroup(space, binding, bot) != ""
 	link := ""
-	if account.ID == space.Owner && !connected && bot.LinkCode != "" && bot.LinkUntil.After(time.Now()) {
+	if space.canManage(account) && !connected && bot.LinkCode != "" && bot.LinkUntil.After(time.Now()) {
 		link = "https://t.me/" + bot.Username + "?startgroup=" + bot.LinkCode
 	}
 	w.Header().Set("Cache-Control", "no-store")

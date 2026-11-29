@@ -1,6 +1,7 @@
 import { after, type NextRequest } from 'next/server';
 import { appLink, emailConfig, sendEmail } from '../../lib/email';
 import { welcomeEmail } from '../../lib/welcome-email';
+import { notifyTeamInviter, teamInviterHeader } from '../../lib/team-email';
 
 export const runtime = 'nodejs';
 
@@ -29,6 +30,7 @@ export async function POST(request: NextRequest) {
 
   if (response.ok) {
     const account = await response.clone().json() as { name: string; workspace: { Role: string } };
+    notifyTeamInviter(response.headers, { name: account.name, email }, request.nextUrl.origin);
     const config = emailConfig();
     const link = appLink('/conversations', request.nextUrl.origin);
     if (config && link) {
@@ -42,5 +44,7 @@ export async function POST(request: NextRequest) {
       });
     }
   }
-  return response;
+  const headers = new Headers(response.headers);
+  headers.delete(teamInviterHeader);
+  return new Response(response.body, { status: response.status, headers });
 }

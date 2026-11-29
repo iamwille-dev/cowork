@@ -282,7 +282,7 @@ function createIntegration(app: Hono, mastra: Mastra, settings: NonNullable<Retu
         ? { available: liveModel, status: 'active', team: row.team_name, teamId: row.team_id, appId: settings.appId }
         : { available: liveModel, status: 'disconnected' });
     }
-    if (!workspace.owner) return c.json({ error: 'Workspace owner access required.' }, 403);
+    if (!workspace.owner) return c.json({ error: 'Workspace administrator access required.' }, 403);
     if (c.req.header('content-type')?.split(';', 1)[0] !== 'application/json') return c.json({ error: 'Invalid request.' }, 415);
     const input = await c.req.json<{ action?: string } | null>().catch(() => null);
     if (input?.action !== 'connect' && input?.action !== 'disconnect') return c.json({ error: 'Invalid Slack action.' }, 400);
@@ -566,7 +566,7 @@ function registerManagedSlack(app: Hono, mastra: Mastra, liveModel: boolean, ori
       const { rows } = await db.execute({ sql: 'SELECT 1 FROM cowork_slack_configuration WHERE workspace = ?', args: [workspace.id] });
       return c.json({ available: liveModel, status: 'disconnected', needsToken: !rows.length && settings?.name !== agent.Name });
     }
-    if (!workspace.owner) return c.json({ error: 'Workspace owner access required.' }, 403);
+    if (!workspace.owner) return c.json({ error: 'Workspace administrator access required.' }, 403);
     if (c.req.header('content-type')?.split(';', 1)[0] !== 'application/json') return c.json({ error: 'Invalid request.' }, 415);
     const input = await c.req.json<{ action?: string; refreshToken?: string } | null>().catch(() => null);
     if (input?.action !== 'connect' && input?.action !== 'disconnect') return c.json({ error: 'Invalid Slack action.' }, 400);
