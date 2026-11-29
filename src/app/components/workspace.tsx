@@ -189,7 +189,10 @@ function ClerkWorkspace(props: WorkspaceAccessProps) {
     <main><ClerkSignIn key={props.initialMode} initialMode={props.initialMode}
       invitationPath={props.invitation ? teamJoinPath : undefined} /></main>
   </>;
-  return <WorkspaceContent key={userId} {...props} clerkSignOut={() => signOut({ redirectUrl: props.invitation ? teamJoinPath : '/conversations' })} />;
+  return <WorkspaceContent key={userId} {...props} clerkSignOut={async () => {
+      try { sessionStorage.removeItem(teamInviteStorage); } catch { /* Storage may be disabled. */ }
+      await signOut({ redirectUrl: props.invitation ? teamJoinPath : '/conversations' });
+    }} />;
 }
 
 function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOut }: WorkspaceAccessProps & { clerkSignOut?: () => Promise<void> }) {

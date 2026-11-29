@@ -50,6 +50,10 @@ func (space *Workspace) memberRole(account Account) string {
 }
 
 func requireWorkspaceAdmin(w http.ResponseWriter, space *Workspace, account Account) bool {
+	if !adminMFASatisfied(account.SessionMFA) {
+		fail(w, http.StatusForbidden, "Verify a second factor in Account security before managing this workspace.")
+		return false
+	}
 	if !space.canManage(account) {
 		fail(w, http.StatusForbidden, "Workspace administrator access required.")
 		return false

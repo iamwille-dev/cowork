@@ -14,6 +14,7 @@ import (
 
 	"github.com/clerk/clerk-sdk-go/v2"
 	"github.com/clerk/clerk-sdk-go/v2/jwks"
+	clerkSessions "github.com/clerk/clerk-sdk-go/v2/session"
 	"github.com/clerk/clerk-sdk-go/v2/user"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -34,8 +35,32 @@ func TestClerkOnboarding(t *testing.T) {
 		t.Fatal(err)
 	}
 	verificationKey := jose.JSONWebKey{Key: &private.PublicKey, KeyID: "cowork-clerk-test", Algorithm: "RS256", Use: "sig"}
+	revoked := false
+	otherRevoked := false
+	secondFactor := 0
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/sessions" {
+			json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "sess_user_new", "user_id": "user_new", "status": "active"}, {"id": "sess_other", "user_id": "user_new", "status": "active"}}, "total_count": 2})
+			return
+		}
+		if r.URL.Path == "/sessions/sess_other/revoke" && r.Method == "POST" {
+			otherRevoked = true
+			w.Write([]byte(`{"id":"sess_other","user_id":"user_new","status":"revoked"}`))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/sessions/sess_") {
+			status := "active"
+			if revoked || (r.URL.Path == "/sessions/sess_other" && otherRevoked) {
+				status = "revoked"
+			}
+			subject := strings.TrimPrefix(r.URL.Path, "/sessions/sess_")
+			if subject == "other" {
+				subject = "user_new"
+			}
+			json.NewEncoder(w).Encode(map[string]any{"id": strings.TrimPrefix(r.URL.Path, "/sessions/"), "user_id": subject, "status": status, "expire_at": time.Now().Add(time.Hour).UnixMilli()})
+			return
+		}
 		switch r.URL.Path {
 		case "/jwks":
 			json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{verificationKey}})
@@ -54,18 +79,24 @@ func TestClerkOnboarding(t *testing.T) {
 	t.Cleanup(mock.Close)
 	config := &clerk.ClientConfig{BackendConfig: clerk.BackendConfig{URL: &mock.URL, HTTPClient: mock.Client()}}
 	previous := clerkBackend
-	clerkBackend = func() clerkClients { return clerkClients{jwks.NewClient(config), user.NewClient(config)} }
+	clerkBackend = func() clerkClients {
+		return clerkClients{jwks.NewClient(config), user.NewClient(config), clerkSessions.NewClient(config)}
+	}
 	t.Cleanup(func() { clerkBackend = previous })
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: private}, (&jose.SignerOptions{}).WithHeader(jose.HeaderKey("kid"), verificationKey.KeyID))
 	if err != nil {
 		t.Fatal(err)
 	}
-	token := func(subject, party string) string {
+	token := func(subject, party string, sessionOverride ...string) string {
 		t.Helper()
 		now := time.Now()
+		sid := "sess_" + subject
+		if len(sessionOverride) > 0 {
+			sid = sessionOverride[0]
+		}
 		value, err := jwt.Signed(signer).Claims(map[string]any{
-			"sub": subject, "iss": issuer, "sid": "sess_fixture", "azp": party,
-			"exp": now.Add(time.Minute).Unix(), "nbf": now.Add(-time.Second).Unix(),
+			"sub": subject, "iss": issuer, "sid": sid, "azp": party,
+			"iat": now.Unix(), "fva": []int{0, secondFactor}, "exp": now.Add(time.Minute).Unix(), "nbf": now.Add(-time.Second).Unix(),
 		}).Serialize()
 		if err != nil {
 			t.Fatal(err)
@@ -157,4 +188,18 @@ func TestClerkOnboarding(t *testing.T) {
 		t.Fatal("the inviter should be notified when the Clerk user joins")
 	}
 	request("POST", "/api/team/invite", `{}`, invited, http.StatusForbidden)
+	t.Setenv("COWORK_REQUIRE_ADMIN_MFA", "1")
+	secondFactor = -1
+	request("POST", "/api/agent-grants", `{"Grants":{}}`, token("user_new", origin), http.StatusForbidden)
+	secondFactor = 0
+	request("POST", "/api/agent-grants", `{"Grants":{}}`, token("user_new", origin), http.StatusOK)
+	other := token("user_new", origin, "sess_other")
+	request("GET", "/api/workspace", "", other, http.StatusOK)
+	request("POST", "/api/security/revoke-other-sessions", `{}`, session, http.StatusOK)
+	request("GET", "/api/workspace", "", other, http.StatusUnauthorized)
+	request("GET", "/api/workspace", "", session, http.StatusOK)
+	// Reuse the exact still-unexpired cookie after provider-side logout.
+	revoked = true
+	request("GET", "/api/workspace", "", session, http.StatusUnauthorized)
+
 }

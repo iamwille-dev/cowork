@@ -2,6 +2,8 @@ import { Button, buttonClassName } from './app/components/button';
 import { Input } from './app/components/input';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
+import { useClerk } from '@clerk/nextjs';
+import { useClerkMode } from './app/components/clerk-auth';
 import { channelAgents, channelAgentIds, type ChannelAgent } from './mastra/channels/agents';
 import { api } from './app/components/api';
 import { ManagedConnections, type AgentGrants } from './app/components/managed-connections';
@@ -11,6 +13,7 @@ import type { TeamInvitation, TeamInvitationResult, TeamMember, TeamRole } from 
 import type { AgentMemory, AgentMemoryUpdate, AgentSetup, AgentUpdate, WorkspaceAgent } from './app/lib/workspace-agents';
 
 const sections = [
+  { id: 'account-security', title: 'Account security' },
   { id: 'appearance', title: 'Appearance' },
   { id: 'agents', title: 'Agents' },
   { id: 'members', title: 'Team' },
@@ -406,6 +409,34 @@ function GitTokenForm({ provider, configured, owner, saveGitToken }: {
   );
 }
 
+function ClerkAccountSecurity() {
+  const { openUserProfile } = useClerk();
+  const [notice, setNotice] = useState('');
+  const [working, setWorking] = useState(false);
+  async function revokeOthers() {
+    setWorking(true); setNotice('');
+    try {
+      const result = await api<{ revoked: number }>('security/revoke-other-sessions', {});
+      setNotice(result.revoked ? 'Other devices have been signed out. This session is still active.' : 'There are no other active sessions.');
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not end other sessions.'); }
+    finally { setWorking(false); }
+  }
+  return <div className="space-y-3">
+    <Button type="button" onClick={() => openUserProfile()}>Manage account security</Button>
+    <p>After changing your password, you can sign out all other devices here.</p>
+    <Button type="button" disabled={working} onClick={() => void revokeOthers()}>{working ? 'Signing out other devices…' : 'Sign out other devices'}</Button>
+    {notice && <p role="status">{notice}</p>}
+  </div>;
+}
+
+function AccountSecurity() {
+  const mode = useClerkMode();
+  return <SettingsSection title="Account security" description="Manage your sign-in methods and active sessions.">
+    {mode === 'clerk' ? <ClerkAccountSecurity /> : <p>Account security is managed by your workspace administrator.</p>}
+    <p>To request deletion of your account or workspace data, contact <a href="mailto:privacy@hirecowork.com">privacy@hirecowork.com</a>. We verify ownership before deleting shared workspace data.</p>
+  </SettingsSection>;
+}
+
 export function Settings(props: SettingsProps) {
   const [active, setActive] = useState<(typeof sections)[number]['id']>('appearance');
   const settingsNav = useRef<HTMLElement>(null);
@@ -435,6 +466,7 @@ export function Settings(props: SettingsProps) {
         </nav>
       </header>
       <div className="settings-content">
+        {active === 'account-security' && <AccountSecurity />}
         {active === 'appearance' && (
           <SettingsSection title="Color theme" description="Choose how Cowork looks in this browser.">
             <ThemeOptions theme={props.theme} changeTheme={props.changeTheme} />

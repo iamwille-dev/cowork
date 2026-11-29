@@ -25,6 +25,7 @@ type Account struct {
 	ID, Name, Email, Salt, Password, Workspace string
 	ClerkID                                    string `json:",omitempty"`
 	WorkspaceAdmin                             bool   `json:",omitempty"`
+	SessionMFA                                 bool   `json:"-"`
 }
 type Message struct {
 	Author, Text    string
@@ -307,14 +308,19 @@ func API(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, 200, map[string]string{"status": "ok"})
 		return
 	}
-	var subject string
+	var subject, clerkSessionID string
+	var sessionMFA bool
 	var profile clerkProfile
 	if clerkEnabled() && !strings.HasPrefix(route, "guest/") {
 		if route == "signup" || route == "login" || route == "logout" {
 			fail(w, http.StatusGone, "Use Clerk to sign in or out.")
 			return
 		}
-		subject, _ = clerkSession(w, r)
+		subject, clerkSessionID, sessionMFA = clerkSession(w, r)
+		if route == "security/revoke-other-sessions" {
+			revokeOtherSessions(w, r, subject, clerkSessionID)
+			return
+		}
 		if route == "onboarding" {
 			if subject == "" {
 				fail(w, http.StatusUnauthorized, "Sign in to continue.")
@@ -350,6 +356,7 @@ func API(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		account, ok = accountForClerk(d, subject)
+		account.SessionMFA = sessionMFA
 		if !ok && subject == "" {
 			account, ok = workerAccount(r, d, route)
 		}
@@ -387,7 +394,7 @@ func API(w http.ResponseWriter, r *http.Request) {
 					agents = append(agents, slackAgentSummary{agent.ID, agent.Role, agent.Name})
 				}
 			}
-			jsonReply(w, 200, map[string]any{"id": space.ID, "role": space.Role, "owner": space.canManage(account), "agents": agents})
+			jsonReply(w, 200, map[string]any{"id": space.ID, "role": space.Role, "owner": space.canManage(account) && adminMFASatisfied(account.SessionMFA), "agents": agents})
 			return
 		}
 		if route == "chat-session" {
