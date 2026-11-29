@@ -25,6 +25,17 @@ test('chat scope uses the latest message with conversation context and redirects
   assert.equal(decide.mock.callCount(), 2);
 });
 
+test('a request to schedule a social media post stays with the Social Media Manager', async (t) => {
+  t.mock.method(agentRequestClassifier, 'decide', async () => ({
+    answers: { role: { type: 'choice', choice: 'Social Media Manager' } },
+  }));
+  const request = [{ Text: 'Schedule this caption as an Instagram post tomorrow.' }];
+  assert.deepEqual(await checkChatScope('Developer', request), {
+    allowed: false, message: 'Send this request to a Social Media Manager agent.',
+  });
+  assert.deepEqual(await checkChatScope('Social Media', request), { allowed: true });
+});
+
 test('task scope allows shared requests, blocks split-scope work, and fails closed on refusal', async (t) => {
   const task = { Title: 'Follow up', Brief: 'Draft a follow-up for the prospect.' };
   let response: { type: 'choice'; choice: string } | { type: 'refusal' } = { type: 'choice', choice: 'shared' };
