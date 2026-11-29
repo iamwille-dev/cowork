@@ -8,7 +8,7 @@ The app's Go module minimums include Encore-injected dependencies. Do not remove
 
 Browser authentication requires a verified Clerk signature, the configured authorized party, a session ID, issued/expiry claims with a positive lifetime no greater than 24 hours, and a currently active Clerk session matching the subject. Session status is fetched with a bounded timeout on each request and fails closed on provider errors. This makes provider-side logout/revocation effective even before the short-lived JWT expires. This adds a Clerk API dependency and per-request latency; do not cache successful results without documenting the revocation window.
 
-The Account security settings entry opens Clerk's account management, including active sessions. Logout clears the stored Cowork invitation token before Clerk sign-out. Theme preference is not sensitive and is retained.
+The Account security settings entry opens Clerk's account management, including active sessions. Logout clears the stored Cowork invitation token before Clerk sign-out and again after provider revocation, then replaces the document at /conversations. This prevents Clerk hash routing from restoring an old invitation URL and removes the previous workspace from client memory. Theme preference is not sensitive and is retained.
 
 The Account security page also provides an authenticated "Sign out other devices" action. Its server-side endpoint lists only the current subject's sessions, revokes other active sessions and keeps the current device. HTTP tests reuse the same unexpired cookie before and after revocation to verify denial. Password-change/reset behavior itself remains owned by Clerk; this explicit termination option does not claim automatic revocation on password change.
 
