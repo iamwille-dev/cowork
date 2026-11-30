@@ -54,15 +54,15 @@ func clerkSessionCookie(r *http.Request) (*http.Cookie, error) {
 	return r.Cookie("__session")
 }
 
-func clerkSession(w http.ResponseWriter, r *http.Request) (string, string, bool) {
+func clerkSession(w http.ResponseWriter, r *http.Request) (string, string, bool, int) {
 	issuer := strings.TrimSpace(os.Getenv("COWORK_CLERK_ISSUER"))
 	origin := strings.TrimRight(strings.TrimSpace(os.Getenv("COWORK_PUBLIC_URL")), "/")
 	cookie, err := clerkSessionCookie(r)
 	if err != nil || issuer == "" || origin == "" || os.Getenv("CLERK_SECRET_KEY") == "" {
-		return "", "", false
+		return "", "", false, http.StatusUnauthorized
 	}
 	if requestOrigin := r.Header.Get("Origin"); requestOrigin != "" && requestOrigin != origin {
-		return "", "", false
+		return "", "", false, http.StatusUnauthorized
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -82,10 +82,22 @@ func clerkSession(w http.ResponseWriter, r *http.Request) (string, string, bool)
 			mfa = claims.FactorVerificationAge[1] >= 0
 		}
 	})).ServeHTTP(w, r.WithContext(ctx))
-	if subject == "" || !ActiveClerkSession(ctx, subject, sessionID) {
-		return "", "", false
+	if subject == "" {
+		return "", "", false, http.StatusUnauthorized
 	}
-	return subject, sessionID, mfa
+	session, err := clerkBackend().sessions.Get(ctx, sessionID)
+	if err != nil {
+		var apiError *clerk.APIErrorResponse
+		if errors.As(err, &apiError) && apiError.HTTPStatusCode == http.StatusNotFound {
+			return "", "", false, http.StatusUnauthorized
+		}
+		return "", "", false, http.StatusServiceUnavailable
+	}
+	// Check provider-side revocation on every request, even for unexpired JWTs.
+	if session == nil || session.ID != sessionID || session.UserID != subject || session.Status != "active" || session.ExpireAt <= time.Now().UnixMilli() {
+		return "", "", false, http.StatusUnauthorized
+	}
+	return subject, sessionID, mfa, http.StatusOK
 }
 
 // AgentConnectionsIdentity authenticates an owner using Cowork's workspace rules.
@@ -93,9 +105,9 @@ func AgentConnectionsIdentity(w http.ResponseWriter, r *http.Request) (string, s
 	if !clerkEnabled() {
 		return "", "", http.StatusServiceUnavailable
 	}
-	subject, session, mfa := clerkSession(w, r)
-	if subject == "" {
-		return "", "", http.StatusUnauthorized
+	subject, session, mfa, status := clerkSession(w, r)
+	if status != http.StatusOK {
+		return "", "", status
 	}
 	if r.Method != http.MethodGet && !adminMFASatisfied(mfa) {
 		return "", "", http.StatusForbidden
@@ -378,16 +390,6 @@ func (space *Workspace) threadAgent(id string) workspaceAgent {
 	}
 	agent, _ := space.agent("")
 	return agent
-}
-
-// ActiveClerkSession checks provider-side revocation on every browser request.
-// Do not cache a successful result: logout must invalidate an unexpired JWT.
-func ActiveClerkSession(ctx context.Context, subject, id string) bool {
-	if subject == "" || id == "" {
-		return false
-	}
-	session, err := clerkBackend().sessions.Get(ctx, id)
-	return err == nil && session != nil && session.ID == id && session.UserID == subject && session.Status == "active" && session.ExpireAt > time.Now().UnixMilli()
 }
 
 func adminMFASatisfied(verified bool) bool {

@@ -108,7 +108,7 @@
 
 
 main { @apply min-w-0; }
-#notice {
+#notice, #workspace-connection {
   @apply mx-auto mt-4 rounded-lg border px-4 py-2.5 text-sm;
   width: min(1200px, calc(100% - 32px)); background: var(--warning-bg); color: var(--warning); border-color: var(--line);
 }

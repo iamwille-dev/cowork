@@ -2,7 +2,7 @@
 
 import { Button, buttonClassName } from './button';
 import { Input, Textarea } from './input';
-import { useEffect, useRef, useState, useTransition, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, useTransition, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useAuth, useClerk } from '@clerk/nextjs';
@@ -205,9 +205,11 @@ function ClerkWorkspace(props: WorkspaceAccessProps) {
 
 function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOut }: WorkspaceAccessProps & { clerkSignOut?: () => Promise<void> }) {
   const router = useRouter();
+  const usesClerk = Boolean(clerkSignOut);
   const [openingChat, startChatTransition] = useTransition();
   const [state, setState] = useState<WorkspaceData | null>();
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [refreshProblem, setRefreshProblem] = useState<'auth' | 'connection' | null>(null);
   const [joinedTeam, setJoinedTeam] = useState(false);
   const { theme, changeTheme, toggleTheme } = useWorkspaceTheme();
   const [notice, setNotice] = useState('');
@@ -218,35 +220,81 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
   const [inviteMode, setInviteMode] = useState<'email' | 'teammate'>('email');
   const [selectedDay, setSelectedDay] = useState(() => new Date());
   const pending = useRef(false);
-  const revision = useRef(0);
+  const refreshRequest = useRef<AbortController | null>(null);
+  const lastFailure = useRef<typeof refreshProblem>(null);
 
-  async function refresh() {
-    const startedAt = revision.current;
+  const cancelRefresh = useCallback(() => {
+    const request = refreshRequest.current;
+    refreshRequest.current = null;
+    request?.abort();
+  }, []);
+
+  const clearRefreshProblem = useCallback(() => {
+    lastFailure.current = null;
+    setRefreshProblem(null);
+  }, []);
+
+  const acceptWorkspace = useCallback((data: WorkspaceData) => {
+    setState(data);
+    setNeedsSetup(false);
+    clearRefreshProblem();
+  }, [clearRefreshProblem]);
+
+  const refresh = useCallback(async () => {
+    if (pending.current || refreshRequest.current) return;
+    const request = new AbortController();
+    refreshRequest.current = request;
+    const timeout = window.setTimeout(() => request.abort(), 12_000);
     try {
-      const data = await api<WorkspaceData>('workspace');
-      if (!pending.current && startedAt === revision.current) {
-        setState(data);
-        setNeedsSetup(false);
-      }
+      const data = await api<WorkspaceData>('workspace', undefined, request.signal);
+      if (refreshRequest.current !== request) return;
+      acceptWorkspace(data);
     } catch (error) {
-      if (pending.current || startedAt !== revision.current) return;
-      const status = (error as { status?: number }).status;
-      setState(null);
-      setNeedsSetup(status === 428);
-      if (status !== 401 && status !== 428) setNotice((error as Error).message);
+      if (refreshRequest.current !== request) return;
+      const status = (error as { status?: number } | null)?.status;
+      if (status === 428) {
+        setState(null);
+        setNeedsSetup(true);
+        setModal(null);
+        setSchedule(null);
+        clearRefreshProblem();
+        return;
+      }
+      const problem = status === 401 || status === 403 ? 'auth' : 'connection';
+      if (problem === 'auth' && (!usesClerk || lastFailure.current === 'auth')) {
+        setState(null);
+        setNeedsSetup(false);
+        setModal(null);
+        setSchedule(null);
+        setRefreshProblem(usesClerk ? 'auth' : null);
+      } else if (lastFailure.current) {
+        setRefreshProblem('connection');
+      }
+      lastFailure.current = problem;
+    } finally {
+      window.clearTimeout(timeout);
+      if (refreshRequest.current === request) refreshRequest.current = null;
     }
-  }
+  }, [acceptWorkspace, clearRefreshProblem, usesClerk]);
 
   useEffect(() => {
+    const refreshIfVisible = () => { if (!document.hidden) void refresh(); };
     void refresh();
-    const timer = window.setInterval(() => { if (!pending.current) void refresh(); }, 4000);
-    return () => window.clearInterval(timer);
-  }, []);
+    const timer = window.setInterval(refreshIfVisible, 4000);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    window.addEventListener('online', refreshIfVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+      window.removeEventListener('online', refreshIfVisible);
+      cancelRefresh();
+    };
+  }, [cancelRefresh, refresh]);
 
   async function run(action: () => Promise<void>, onError: (message: string) => void = setNotice) {
     if (pending.current) return false;
     pending.current = true;
-    revision.current += 1;
+    cancelRefresh();
     setBusy(true);
     setNotice('');
     try { await action(); return true; }
@@ -256,7 +304,7 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
 
   async function writeDecision(path: 'approval/decide' | 'task/review', data: object) {
     let message = 'Wait for the current workspace action to finish.';
-    const saved = await run(async () => setState(await api<WorkspaceData>(path, data)), (error) => { message = error; });
+    const saved = await run(async () => acceptWorkspace(await api<WorkspaceData>(path, data)), (error) => { message = error; });
     if (!saved) {
       void refresh();
       throw new Error(message);
@@ -265,7 +313,7 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
 
   const write = async (path: string, data: object) => {
     const result = await api<WorkspaceData>(path, data);
-    setState(result);
+    acceptWorkspace(result);
     return result;
   };
 
@@ -338,12 +386,17 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
   const signOut = clerkSignOut ?? (async () => {
     await api('logout', {});
     setState(null);
+    clearRefreshProblem();
     if (!invitation) router.push('/conversations');
   });
 
+  const reconnecting = refreshProblem === 'connection' && (state || needsSetup)
+    ? <div id="workspace-connection" role="status">Reconnecting to Cowork…</div>
+    : null;
   if (invitation && joinedTeam) return <main className="workspace-setup"><p role="status">Opening your workspace…</p></main>;
   if (invitation && state) return <main className="workspace-setup">
     <header><h1>This account already has a workspace</h1><p>Sign out and use the email address your teammate invited.</p></header>
+    {reconnecting}
     {notice && <p role="alert">{notice}</p>}
     <div className="setup-controls">
       <Button type="button" disabled={busy} onClick={() => void run(signOut)}>Sign out</Button>
@@ -356,12 +409,12 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
       <header className="setup-session">
         <Button variant="quiet" type="button" disabled={busy} onClick={() => void run(clerkSignOut)}>Sign out</Button>
       </header>
+      {reconnecting}
       {notice && <div id="notice" role="alert">{notice}</div>}
       <WorkspaceOnboarding setup={state ?? undefined} busy={busy} configured={Boolean(state?.agentConnectionHasKey)} invitation={invitation}
         managed={Boolean(state?.managedConnections)} grants={grants} saveGrants={saveGrants}
         save={(settings) => run(async () => {
           const data = await write('onboarding', settings);
-          setNeedsSetup(false);
           if (invitation || !data.workspace.OnboardingStep) finishJoining();
         })}
       />
@@ -387,13 +440,16 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
     }}>
     <main data-view={contentMode}>
       {view === 'tasks' && <div className="sr-only" role="status">{taskAnnouncement}</div>}
+      {reconnecting}
       {notice && !modal && !showLegacyAuth && <div id="notice" role="status">{notice}</div>}
-      {state === undefined && <p className="p-6" role="status">Loading workspace…</p>}
-      {state === null && clerkSignOut && <div className="workspace-setup">
-        {!notice && <p role="alert">Cowork couldn’t verify your sign-in.</p>}
+      {state === undefined && !refreshProblem && <p className="p-6" role="status">Loading workspace…</p>}
+      {!state && !showLegacyAuth && refreshProblem && <div className="workspace-setup">
+        <p role="alert">{refreshProblem === 'auth'
+          ? 'Cowork couldn’t verify your sign-in.'
+          : 'Cowork couldn’t load your workspace. It will retry automatically.'}</p>
         <div className="setup-controls">
-          <Button variant="quiet" type="button" onClick={() => void refresh()}>Try again</Button>
-          <Button variant="quiet" type="button" onClick={() => void run(clerkSignOut)}>Sign out</Button>
+          <Button variant="quiet" type="button" disabled={busy} onClick={() => void refresh()}>Try again</Button>
+          {clerkSignOut && <Button variant="quiet" type="button" disabled={busy} onClick={() => void run(clerkSignOut)}>Sign out</Button>}
         </div>
       </div>}
       {showLegacyAuth && <AuthForm initialMode={initialMode} invitation={invitation} busy={busy} notice={notice} clearNotice={() => setNotice('')}
@@ -422,9 +478,8 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
               tasks={tasks.filter((task) => !task.PrivateMemberID && (task.ThreadID ?? '') === current.ID &&
                 (task.Review || task.Status === 'Ready for review' || task.Status === 'Failed' || task.Status === 'Blocked'))}
               send={async (transport) => {
-                await run(async () => {
-                  try { await transport(); } finally { setState(await api<WorkspaceData>('workspace')); }
-                });
+                await run(transport);
+                await refresh();
               }} />
           </div> : threadId !== undefined ? <p className="p-6">Conversation not found.</p> : <>
             {invitations.length > 0 && <section className="panel thread-invitations">

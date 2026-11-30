@@ -339,7 +339,12 @@ func API(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusGone, "Use Clerk to sign in or out.")
 			return
 		}
-		subject, clerkSessionID, sessionMFA = clerkSession(w, r)
+		var status int
+		subject, clerkSessionID, sessionMFA, status = clerkSession(w, r)
+		if status == http.StatusServiceUnavailable {
+			fail(w, status, "Cowork couldn’t check your session. Try again shortly.")
+			return
+		}
 		if route == "security/revoke-other-sessions" {
 			revokeOtherSessions(w, r, subject, clerkSessionID)
 			return

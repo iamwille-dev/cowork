@@ -37,6 +37,7 @@ func TestClerkOnboarding(t *testing.T) {
 	verificationKey := jose.JSONWebKey{Key: &private.PublicKey, KeyID: "cowork-clerk-test", Algorithm: "RS256", Use: "sig"}
 	revoked := false
 	otherRevoked := false
+	sessionLookupStatus := http.StatusOK
 	secondFactor := 0
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -50,6 +51,11 @@ func TestClerkOnboarding(t *testing.T) {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/sessions/sess_") {
+			if sessionLookupStatus != http.StatusOK {
+				w.WriteHeader(sessionLookupStatus)
+				w.Write([]byte(`{"errors":[{"code":"test_session_lookup_error","message":"Session lookup failed"}]}`))
+				return
+			}
 			status := "active"
 			if revoked || (r.URL.Path == "/sessions/sess_other" && otherRevoked) {
 				status = "revoked"
@@ -197,6 +203,14 @@ func TestClerkOnboarding(t *testing.T) {
 	request("GET", "/api/workspace", "", other, http.StatusOK)
 	request("POST", "/api/security/revoke-other-sessions", `{}`, session, http.StatusOK)
 	request("GET", "/api/workspace", "", other, http.StatusUnauthorized)
+	request("GET", "/api/workspace", "", session, http.StatusOK)
+	sessionLookupStatus = http.StatusTooManyRequests
+	request("GET", "/api/workspace", "", session, http.StatusServiceUnavailable)
+	sessionLookupStatus = http.StatusBadGateway
+	request("GET", "/api/workspace", "", session, http.StatusServiceUnavailable)
+	sessionLookupStatus = http.StatusNotFound
+	request("GET", "/api/workspace", "", session, http.StatusUnauthorized)
+	sessionLookupStatus = http.StatusOK
 	request("GET", "/api/workspace", "", session, http.StatusOK)
 	// Reuse the exact still-unexpired cookie after provider-side logout.
 	revoked = true
