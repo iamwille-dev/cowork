@@ -68,6 +68,12 @@
     },
     "archiver": {
       "readdir-glob": "^4.0.0"
-    }
+    },
+    "@copilotkit/runtime": {
+      "@hono/node-server": "$@hono/node-server"
+    },
+    "graphql-scalars": "2.0.1",
+    "katex": "0.18.2",
+    "zod": "$zod"
   }
 }
