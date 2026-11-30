@@ -11,12 +11,14 @@ test('publishes a stable preview and restores the saved changes when the sandbox
   const runnerPath = join(state, 'runner.mjs');
   const previous = { ...process.env };
   t.after(() => {
-    for (const name of ['OPENROUTER_API_KEY', 'COWORK_STATE_DIR', 'COWORK_RUNNER']) {
+    for (const name of ['OPENROUTER_API_KEY', 'COWORK_STATE_DIR', 'COWORK_RUNNER', 'MASTRA_DOCKER_HOST', 'MASTRA_DOCKER_CERT_DIR']) {
       if (previous[name] === undefined) delete process.env[name];
       else process.env[name] = previous[name];
     }
   });
   delete process.env.OPENROUTER_API_KEY;
+  delete process.env.MASTRA_DOCKER_HOST;
+  delete process.env.MASTRA_DOCKER_CERT_DIR;
   process.env.COWORK_STATE_DIR = state;
   process.env.COWORK_RUNNER = runnerPath;
   await writeFile(runnerPath, `
@@ -64,16 +66,23 @@ test('publishes a stable preview and restores the saved changes when the sandbox
     '<!doctype html>\n<html lang="en"><body>Test</body></html>');
   assert.equal(standaloneDocument('<html lang="en"><body>Unfinished'), undefined);
   const runner = await import(runnerPath);
-  const task = { ID: 'a'.repeat(48), Title: 'Update API', Brief: 'Changed source', Repository: 'https://repository.example/main', UI: false };
+  const task = { ID: 'a'.repeat(48), Title: 'Update Next.js API', Brief: 'Changed source', Repository: 'https://repository.example/main', UI: false };
   const run = async (ID: string) => (await developerWorkflow.createRun()).start({ inputData: { ...task, ID }, requestContext: new RequestContext() });
-  const unsupported = await (await developerWorkflow.createRun()).start({
-    inputData: { ...task, ID: 'c'.repeat(48), Title: 'Build Next.js landing page', Repository: '', UI: true },
-    requestContext: new RequestContext(),
-  });
+  const nextProject = { ...task, ID: 'c'.repeat(48), Title: 'Build Next.js landing page', Repository: '', UI: true };
+  const start = async () => (await developerWorkflow.createRun()).start({ inputData: nextProject, requestContext: new RequestContext() });
+  const unsupported = await start();
   assert.equal(unsupported.status, 'success');
   if (unsupported.status !== 'success') assert.fail('Workflow returned no result.');
   assert.match(unsupported.result.Error, /needs a sandbox runner that can build Next.js projects/);
   assert.deepEqual(unsupported.result.Artifacts, []);
+
+  process.env.MASTRA_DOCKER_HOST = 'docker.example';
+  process.env.MASTRA_DOCKER_CERT_DIR = '/test/docker-certs';
+  const docker = await start();
+  assert.equal(docker.status, 'success');
+  if (docker.status !== 'success') assert.fail('Workflow returned no result.');
+  assert.equal(docker.result.Error, 'A configured model is required to implement a Next.js project.');
+
   const result = await run(task.ID);
   assert.equal(result.status, 'success');
   if (result.status !== 'success') assert.fail('Workflow returned no result.');

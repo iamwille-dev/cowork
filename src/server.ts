@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { dataRoot, openSandboxPreview } from './mastra/workflows/developer.ts';
 import { staticPreviewPolicy } from './mastra/workflows/standalone.ts';
+import { warmNextProjectTemplate } from './mastra/workflows/next-project.ts';
 import { respond, runBackgroundTask, runGmailDigest, runTask } from './mastra/cowork.ts';
 import { executeApprovedAction } from './mastra/tools/agent-connection.ts';
 import { gmailDigestConnection, gmailDigestUnavailable } from './mastra/gmail-digest.ts';
@@ -20,12 +21,13 @@ const types: Record<string, string> = {
   'plan.md': 'text/markdown; charset=utf-8',
   'preview.html': 'text/html; charset=utf-8',
   'screenshot.png': 'image/png',
+  'project.tar.gz': 'application/gzip',
 };
 
 async function worker(request: IncomingMessage, response: ServerResponse) {
   try {
     const url = request.url ?? "";
-    const artifact = /^\/artifact\/([a-f0-9]{48})\/(plan\.md|preview\.html|preview|screenshot\.png)$/.exec(url);
+    const artifact = /^\/artifact\/([a-f0-9]{48})\/(plan\.md|preview\.html|preview|screenshot\.png|project\.tar\.gz)$/.exec(url);
     if (request.method === 'GET' && artifact) {
       const [, task, file] = artifact;
       if (file === 'preview') {
@@ -42,6 +44,7 @@ async function worker(request: IncomingMessage, response: ServerResponse) {
         'Content-Type': types[file],
         'Content-Security-Policy': staticPreviewPolicy,
         ...(file === 'plan.md' && { 'Content-Disposition': 'inline; filename="plan.md"' }),
+        ...(file === 'project.tar.gz' && { 'Content-Disposition': 'attachment; filename="project.tar.gz"' }),
       });
       response.end(bytes);
       return;
@@ -114,4 +117,7 @@ createServer(async (request, response) => {
 }).listen(4402, '127.0.0.1');
 
 startDockerSandboxCleanup();
+if (liveModel) void warmNextProjectTemplate().catch((error) => {
+  console.error('Cowork could not warm the Next.js Docker image:', error instanceof Error ? error.message : 'Unknown error');
+});
 startTelegram(mastra);

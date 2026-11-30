@@ -28,7 +28,7 @@ export type TaskReviewDecision = 'approve' | 'changes';
 export function TaskArtifacts({ task, inline = false }: { task: Task; inline?: boolean }) {
   const prefix = `/api/artifact/${task.ID}/`;
   const artifacts = (task.Artifacts ?? []).filter(({ URL }) =>
-    URL.startsWith('https://') || URL === prefix + 'preview' ||
+    URL.startsWith('https://') || URL === prefix + 'preview' || URL === prefix + 'project.tar.gz' ||
       (URL.startsWith(prefix) && /^[-\w]+\.(md|png|html)$/.test(URL.slice(prefix.length))),
   );
   const screenshot = artifacts.find(({ URL }) => URL === prefix + 'screenshot.png');

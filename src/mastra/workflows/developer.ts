@@ -10,6 +10,8 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { captureStandalonePreview, implementStandalone } from './standalone.ts';
 import { requireToolApproval, webApprovalRequired, workspaceRunId, type ToolGrant } from '../approvals.ts';
+import { dockerSandboxAvailable } from '../docker-workspace.ts';
+import { implementNextProject } from './next-project.ts';
 
 export const dataRoot = resolve(coworkStateDir, 'artifacts');
 const taskSchema = z.object({
@@ -109,9 +111,13 @@ const execute = createStep({
     try {
       const requestsNextJs = /\bNext\.js\b/i.test(task.Title) ||
         /\b(?:use|using|in|with|built in)\s+Next\.js\b/i.test(task.Brief);
-      if (requestsNextJs && (runner === fixtureRunner || runner.standalone)) {
+      const standaloneRunner = runner === fixtureRunner || runner.standalone;
+      const dockerProject = requestsNextJs && standaloneRunner && !task.Repository && dockerSandboxAvailable();
+      if (requestsNextJs && standaloneRunner && !dockerProject) {
+        if (task.Repository) throw new Error('Next.js tasks that specify a repository require a repository-enabled Developer runner.');
         throw new Error('This task needs a sandbox runner that can build Next.js projects. The current runner supports standalone HTML previews.');
       }
+      if (dockerProject && !liveModel) throw new Error('A configured model is required to implement a Next.js project.');
       let plan: string;
       if (liveModel) {
         const brief = [task.Title, task.Brief, task.Repository && `Repository: ${task.Repository}`, task.UI && 'Include a UI screenshot.']
@@ -130,18 +136,22 @@ const execute = createStep({
         plan = `# ${task.Title}\n\n## Brief\n\n${task.Brief}\n\n## Plan\n\n1. Build the requested UI as a standalone preview.\n2. Verify the page renders at 1280 × 800.\n3. Share the preview and screenshot for review.\n`;
       }
       await mkdir(directory, { recursive: true, mode: 0o700 });
-      let sandbox = await runner.create(task, directory);
-      result.Steps.push(runner.standalone ? 'Selected workspace sandbox' : 'Created sandbox');
-      if (task.Repository) {
-        await runner.checkout(sandbox, task.Repository);
-        result.Steps.push('Checked out latest repository revision');
+      let sandbox: unknown;
+      if (!dockerProject) {
+        sandbox = await runner.create(task, directory);
+        result.Steps.push(runner.standalone ? 'Selected workspace sandbox' : 'Created sandbox');
+        if (task.Repository) {
+          await runner.checkout(sandbox, task.Repository);
+          result.Steps.push('Checked out latest repository revision');
+        }
       }
 
       await publish('plan.md', 'Implementation plan', plan);
       result.Steps.push('Saved implementation plan');
 
-      const implementation = await runner.implement(sandbox, task, plan, requestContext);
-      result.Steps.push('Implemented the task');
+      const dockerImplementation = dockerProject ? await implementNextProject(task, plan, requestContext) : undefined;
+      const implementation: Implementation = dockerImplementation ?? await runner.implement(sandbox, task, plan, requestContext);
+      result.Steps.push(dockerProject ? 'Built and ran Next.js in Docker' : 'Implemented the task');
 
       if (implementation.html) {
         await publish('preview.html', 'Sandbox preview', implementation.html);
@@ -156,11 +166,16 @@ const execute = createStep({
       }
       result.Steps.push('Shared sandbox preview');
 
-      if (task.UI || implementation.uiChanged) {
+      if (task.UI || implementation.uiChanged || dockerProject) {
         const screenshot = implementation.screenshot ?? (implementation.html && await captureStandalonePreview(implementation.html));
         if (!screenshot) throw new Error('The sandbox runner did not return a UI screenshot.');
         await publish('screenshot.png', 'UI screenshot', screenshot);
         result.Steps.push('Captured UI screenshot');
+      }
+
+      if (dockerImplementation) {
+        await publish('project.tar.gz', 'Next.js source project', dockerImplementation.archive);
+        return result;
       }
 
       const pullRequest = await runner.openPullRequest(sandbox, task, implementation);

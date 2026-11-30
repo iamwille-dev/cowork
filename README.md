@@ -238,6 +238,8 @@ Mount the client bundle (`ca.pem`, `cert.pem`, and `key.pem`) read-only at that 
 
 The first sandbox tool call starts a `node:22-slim` container. Follow-up turns in the same conversation can reuse files under `/workspace`. Each container has 1 GiB of memory, one CPU of quota, and a 256-process limit. One worker manages up to four containers and removes them after 30 minutes of inactivity. Keep `COWORK_STATE_DIR` on the persistent worker volume so idle cleanup can resume after a restart. Sandbox files are temporary.
 
+Assigned Developer tasks that explicitly request a new Next.js project also use this Docker host. The worker prepares a reusable image with its pinned Next.js and React dependencies at startup. It builds and starts the generated App Router project in a disposable container with networking disabled. The task retains a screenshot of the home page as its review preview and a downloadable source archive. Extract the archive and run `npm install` followed by `npm run dev` to use the app interactively. A configured runner with project support takes priority and handles tasks that specify a repository.
+
 Run the connection check from the worker host or container with the same mounted client bundle. It creates two containers, verifies Node.js execution and file isolation, and removes both containers. The check requires no model API key.
 
 ```sh

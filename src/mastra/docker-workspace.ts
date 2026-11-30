@@ -1,10 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { Agent as HTTPSAgent } from 'node:https';
 import { join } from 'node:path';
 import type { RequestContext } from '@mastra/core/request-context';
 import { Workspace } from '@mastra/core/workspace';
-import { DockerSandbox } from '@mastra/docker';
+import { DockerSandbox, type DockerSandboxOptions, type DockerTemplate } from '@mastra/docker';
 import { coworkStateDir } from '../state.ts';
 
 const idleTimeout = 30 * 60 * 1000;
@@ -16,13 +16,15 @@ function dockerHost() {
   return process.env.MASTRA_DOCKER_HOST?.trim().toLowerCase();
 }
 
+export function dockerSandboxAvailable() {
+  return Boolean(dockerHost() && process.env.MASTRA_DOCKER_CERT_DIR?.trim());
+}
+
 function leaseDirectory(host: string) {
   return join(coworkStateDir, 'docker-sandboxes', createHash('sha256').update(host).digest('hex'));
 }
 
-export function createRemoteWorkspace(id: string) {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/.test(id)) throw new Error('Invalid sandbox ID.');
-
+function remoteDockerConnection(timeout = 30_000) {
   const host = dockerHost();
   const certDir = process.env.MASTRA_DOCKER_CERT_DIR?.trim();
   if (!host || !certDir || !/^[a-zA-Z0-9.-]+$/.test(host)) {
@@ -34,12 +36,19 @@ export function createRemoteWorkspace(id: string) {
   const key = readFileSync(join(certDir, 'key.pem'));
   // Funnel can reset resumed TLS sessions. Keep certificate and hostname verification enabled.
   const agent = new HTTPSAgent({ maxCachedSessions: 0, rejectUnauthorized: true });
+  const dockerOptions = { protocol: 'https', host, port: 443, ca, cert, key, agent, connectionTimeout: 10_000, timeout } as const;
+  return { agent, dockerOptions };
+}
+
+function remoteWorkspace(id: string, options?: Pick<DockerSandboxOptions, 'template' | 'network' | 'readonlyRootfs' | 'tmpfs' | 'env' | 'workingDirectory'>) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/.test(id)) throw new Error('Invalid sandbox ID.');
+  const { agent, dockerOptions } = remoteDockerConnection(options?.template ? 120_000 : undefined);
   const sandbox = new DockerSandbox({
     id,
-    image: 'node:22-slim',
+    ...(!options?.template && { image: 'node:22-slim' }),
     workingDirectory: '/workspace',
     labels: { 'cowork.sandbox': 'true' },
-    dockerOptions: { protocol: 'https', host, port: 443, ca, cert, key, agent, connectionTimeout: 10_000, timeout: 30_000 },
+    dockerOptions,
     memory: 1024 ** 3,
     memorySwap: 1024 ** 3,
     cpuPeriod: 100_000,
@@ -48,6 +57,7 @@ export function createRemoteWorkspace(id: string) {
     capDrop: ['ALL'],
     securityOpt: ['no-new-privileges:true'],
     timeout: 30_000,
+    ...options,
   });
   const workspace = new Workspace({ sandbox });
 
@@ -64,6 +74,20 @@ export function createRemoteWorkspace(id: string) {
       }
     },
   };
+}
+
+export function createRemoteWorkspace(id: string) {
+  return remoteWorkspace(id);
+}
+
+export async function prepareDockerTaskTemplate(create: (options: NonNullable<DockerSandboxOptions['dockerOptions']>) => DockerTemplate) {
+  const { agent, dockerOptions } = remoteDockerConnection(120_000);
+  try {
+    const result = await create(dockerOptions).build({ abortSignal: AbortSignal.timeout(240_000) });
+    if (result.status !== 'ready') throw new Error(result.error ?? 'Docker template build failed.');
+  } finally {
+    agent.destroy();
+  }
 }
 
 type SandboxSession = ReturnType<typeof createRemoteWorkspace> & {
@@ -112,7 +136,7 @@ export function startDockerSandboxCleanup() {
   setInterval(sweep, 60_000).unref();
 }
 
-async function acquireSession(id: string, directory: string) {
+async function acquireSession(id: string, directory: string, create = createRemoteWorkspace) {
   await cleanups.get(id);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const leasePath = join(directory, id);
@@ -120,7 +144,7 @@ async function acquireSession(id: string, directory: string) {
     throw new Error('All Cowork Docker sandboxes are in use. Try again after one expires.');
   }
   try {
-    const session = sessions.get(id) ?? { ...createRemoteWorkspace(id), activeTurns: 0 };
+    const session = sessions.get(id) ?? { ...create(id), activeTurns: 0 };
     // Record the lease before provisioning so the next worker can reap it after a crash.
     writeFileSync(leasePath, '', { mode: 0o600 });
     sessions.set(id, session);
@@ -129,6 +153,38 @@ async function acquireSession(id: string, directory: string) {
   } catch (error) {
     logSandboxError('Cowork could not prepare a Docker sandbox.', id, error);
     throw new Error('Cowork could not prepare the Docker sandbox.');
+  }
+}
+
+export async function withDockerTaskSandbox<T>(
+  taskID: string, template: NonNullable<DockerSandboxOptions['template']>, abortSignal: AbortSignal,
+  run: (sandbox: DockerSandbox) => Promise<T>,
+) {
+  const host = dockerHost();
+  if (!host) throw new Error('The worker has no Docker sandbox host configured.');
+  const id = 'cowork-' + createHash('sha256').update(JSON.stringify(['task', taskID, randomUUID()])).digest('hex');
+  const directory = leaseDirectory(host);
+  const session = await acquireSession(id, directory, (id) => remoteWorkspace(id, {
+    template, network: 'none', readonlyRootfs: true, workingDirectory: '/workspace/project',
+    tmpfs: { '/workspace/project': 'rw,nosuid,nodev,size=384m', '/tmp': 'rw,nosuid,nodev,size=64m' },
+    env: { HOME: '/tmp', NEXT_TELEMETRY_DISABLED: '1' },
+  }));
+  try {
+    try {
+      await session.sandbox.start({ abortSignal });
+    } catch (error) {
+      logSandboxError('Cowork could not start a Developer task sandbox.', id, error);
+      throw new Error('Cowork could not prepare the Next.js build environment in Docker.');
+    }
+    return await run(session.sandbox);
+  } finally {
+    sessions.delete(id);
+    try {
+      await session.destroy();
+      unlinkSync(join(directory, id));
+    } catch (error) {
+      logSandboxError('Cowork could not remove a Developer task sandbox.', id, error);
+    }
   }
 }
 
