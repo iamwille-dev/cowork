@@ -1,7 +1,6 @@
 """Render Cowork pilot previews in the guest's persistent Chromium profile."""
 
 import base64
-import html
 import json
 import os
 from pathlib import Path
@@ -80,27 +79,7 @@ class Desktop(BaseHTTPRequestHandler):
             if not 0 < length <= MAX_REQUEST:
                 raise ValueError()
             task = json.loads(self.rfile.read(length))
-            if not isinstance(task, dict):
-                raise ValueError()
-            legacy = "html" not in task
-            if legacy:
-                title, brief = task["title"], task["brief"]
-                if not isinstance(title, str) or not 0 < len(title) <= 120:
-                    raise ValueError()
-                if not isinstance(brief, str) or not 0 < len(brief) <= 6000:
-                    raise ValueError()
-                markup = (
-                    '<!doctype html><html lang="en"><meta charset="utf-8">'
-                    f"<title>{html.escape(title)}</title>"
-                    '<style>body{margin:8vw;background:#f1efe8;color:#171f1a;'
-                    'font:22px system-ui}h1{font-size:64px}p{white-space:pre-wrap}</style>'
-                    f"<main><h1>{html.escape(title)}</h1><p>{html.escape(brief)}</p></main>"
-                )
-            else:
-                markup = task["html"]
-            if not isinstance(markup, str):
-                raise ValueError()
-            page = markup.encode("utf-8")
+            page = task["html"].encode("utf-8") if isinstance(task["html"], str) else b""
             if not 0 < len(page) <= MAX_HTML:
                 raise ValueError()
         except (ValueError, KeyError, TypeError):
@@ -108,10 +87,7 @@ class Desktop(BaseHTTPRequestHandler):
             return
         with LOCK:
             try:
-                result = render(page)
-                if legacy:
-                    result["html"] = markup
-                body = json.dumps(result).encode()
+                body = json.dumps(render(page)).encode()
             except (OSError, subprocess.SubprocessError):
                 self.send_error(502, "Chromium render failed")
                 return
