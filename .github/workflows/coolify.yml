@@ -85,6 +85,10 @@ jobs:
             if [[ -f "$state_dir/memory.db" ]] && curl --silent --fail http://127.0.0.1:4400/api/health; then
               curl --silent --fail http://127.0.0.1:4400/ -o "$RUNNER_TEMP/cowork-landing.html"
               grep -q 'Get started' "$RUNNER_TEMP/cowork-landing.html"
+              curl --silent --fail --show-error http://127.0.0.1:4400/conversations -o "$RUNNER_TEMP/cowork-conversations.html"
+              grep -q 'Loading workspace' "$RUNNER_TEMP/cowork-conversations.html"
+              curl --silent --fail --show-error http://127.0.0.1:4400/guest -o "$RUNNER_TEMP/cowork-guest.html"
+              grep -q 'Loading invitation' "$RUNNER_TEMP/cowork-guest.html"
               exit 0
             fi
             sleep 2

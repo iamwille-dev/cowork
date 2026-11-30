@@ -4,6 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "postinstall": "node deploy/a2ui-zod-compat.mjs",
     "test": "node --test \"src/**/*.test.ts\"",
     "start": "concurrently --kill-others-on-fail \"npm run agent\" \"next start -p 4400\"",
     "check": "tsc --noEmit",
