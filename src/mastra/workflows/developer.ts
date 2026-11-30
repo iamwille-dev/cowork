@@ -123,7 +123,13 @@ const execute = createStep({
         const brief = [task.Title, task.Brief, task.Repository && `Repository: ${task.Repository}`, task.UI && 'Include a UI screenshot.']
           .filter(Boolean).join('\n\n');
         const planned = await implementationAgent.generate(brief, {
-          system: 'Write an implementation plan in Markdown, with verification and acceptance criteria.',
+          system: dockerProject
+            ? 'Write a Markdown implementation plan in at most 200 words, including verification and acceptance criteria. The project builds and runs offline using the Next.js App Router, JavaScript, React, and plain CSS.'
+            : 'Write an implementation plan in Markdown, with verification and acceptance criteria.',
+          ...(dockerProject && {
+            modelSettings: { maxOutputTokens: 1_200 },
+            providerOptions: { openrouter: { reasoning: { effort: 'low' } } },
+          }),
           toolChoice: implementationToolChoice(brief), maxSteps: 4, requestContext, abortSignal: AbortSignal.timeout(24_000),
           requireToolApproval: requireToolApproval(requestContext?.getRaw('toolGrants') as ToolGrant[] | undefined),
           autoResumeSuspendedTools: false,

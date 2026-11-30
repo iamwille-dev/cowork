@@ -10,7 +10,7 @@ import { chromium } from 'playwright';
 import { z } from 'zod';
 import { requireToolApproval, webApprovalRequired, workspaceRunId, type ToolGrant } from '../approvals.ts';
 import { dockerSandboxAvailable, prepareDockerTaskTemplate, withDockerTaskSandbox } from '../docker-workspace.ts';
-import { guardrailReply } from '../guardrails/feedback.ts';
+import { guardrailMessages, guardrailReply } from '../guardrails/feedback.ts';
 import type { Task } from './developer.ts';
 import { implementationAgent, implementationToolChoice } from './implementation-agent.ts';
 
@@ -39,24 +39,40 @@ const projectFiles = [
   }, null, 2) + '\n' },
   { path: 'next.config.mjs', content: 'export default { experimental: { cpus: 1 } };\n' },
 ];
-const file = z.object({
-  path: z.string().max(140).regex(/^(?:app|components|lib|public)\/(?:[\w()[\]-]+\/)*[\w.-]+\.(?:js|jsx|css|json|svg|txt)$/),
-  content: z.string(),
-});
-const project = z.object({ files: z.array(file).min(2).max(24) });
-type ProjectFile = z.infer<typeof file>;
+const projectFile = z.object({ path: z.string(), content: z.string() });
+const project = z.object({ files: z.array(projectFile).min(1).max(24) });
+type ProjectFile = z.infer<typeof projectFile>;
+const projectPath = /^(?:app|components|lib|public)\/(?:[\w()[\]-]+\/)*[\w.-]+\.(?:js|jsx|css|json|svg|txt)$/;
+const rootLayout = {
+  path: 'app/layout.jsx',
+  content: 'export default function RootLayout({ children }) {\n  return <html lang="en"><body>{children}</body></html>;\n}\n',
+};
+
+class NextProjectSourceError extends Error {}
 
 function readNextProject(text: string): ProjectFile[] {
+  const fenced = text.match(/(?:^|\n)[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```(?=\s|$)/i)?.[1];
+  let decoded: unknown;
   try {
-    const source = text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, '$1');
-    const { files } = project.parse(JSON.parse(source));
-    const paths = new Set(files.map(({ path }) => path));
-    if (paths.size === files.length && ['layout', 'page'].every((name) => paths.has(`app/${name}.jsx`) || paths.has(`app/${name}.js`)) &&
-        files.every(({ content }) => !content.includes('\0')) && Buffer.byteLength(JSON.stringify(files)) <= 80 * 1024) return files;
+    decoded = JSON.parse(fenced ?? text);
   } catch {
-    // The model must return a complete, bounded source tree before Docker can run it.
+    throw new NextProjectSourceError('The response did not contain a complete JSON file list.');
   }
-  throw new Error('The Developer agent did not return a valid Next.js project.');
+  const parsed = project.safeParse(decoded);
+  if (!parsed.success) throw new NextProjectSourceError('The file list must have 1 to 24 entries with a path and source text for each.');
+
+  const files = parsed.data.files.map(({ path, content }) => ({ path: path.replace(/^(?:\.\/)?(?:src\/)?/, ''), content }));
+  if (files.some(({ path, content }) => path.length > 140 || !projectPath.test(path) || content.includes('\0'))) {
+    throw new NextProjectSourceError('At least one file used an unsupported path, extension, or binary content.');
+  }
+  const paths = new Set(files.map(({ path }) => path));
+  if (paths.size !== files.length) throw new NextProjectSourceError('Two files used the same path.');
+  if (!files.some(({ path, content }) => /^app\/page\.jsx?$/.test(path) && content.trim())) {
+    throw new NextProjectSourceError('The home page at app/page.jsx or app/page.js was missing or empty.');
+  }
+  if (Buffer.byteLength(JSON.stringify(files)) > 80 * 1024) throw new NextProjectSourceError('The source exceeded 80 KiB.');
+  if (!paths.has('app/layout.jsx') && !paths.has('app/layout.js')) files.push(rootLayout);
+  return files;
 }
 
 const writeProject = `
@@ -147,19 +163,49 @@ async function archiveProject(files: ProjectFile[]) {
   }
 }
 
-export async function implementNextProject(task: Task, plan: string, requestContext?: RequestContext) {
-  const signal = AbortSignal.timeout(125_000);
+export async function generateNextProject(task: Task, plan: string, signal: AbortSignal, requestContext?: RequestContext) {
   const prompt = `${task.Title}\n\n${task.Brief}\n\nImplementation plan:\n${plan}`;
-  const generated = await implementationAgent.generate(prompt, {
-    system: 'Implement the requested project using the Next.js App Router in JavaScript and plain CSS. Use next, react and react-dom, the only installed packages. Build and runtime are offline. Include the root layout and a visible home page under app/. Use local resources and system fonts. Return only a JSON object with a files array of objects containing path and content strings. Use relative paths under app, components, lib or public with js, jsx, css, json, svg or txt extensions. Cowork supplies package.json and next.config.mjs. The entire JSON response must be at most 80 KiB across 24 files.',
-    toolChoice: implementationToolChoice(prompt), maxSteps: 4, requestContext,
-    abortSignal: AbortSignal.any([signal, AbortSignal.timeout(55_000)]),
-    requireToolApproval: requireToolApproval(requestContext?.getRaw('toolGrants') as ToolGrant[] | undefined),
-    autoResumeSuspendedTools: false, runId: workspaceRunId(task.WorkspaceID),
-  });
-  if (generated.tripwire) throw new Error(guardrailReply(generated.tripwire));
-  if (generated.finishReason === 'suspended') throw new Error(webApprovalRequired);
-  return runNextProject(task.ID, readNextProject(generated.text), signal);
+  const instructions = 'Implement the requested Next.js App Router project in JavaScript and plain CSS. Build and runtime are offline. Use only next, react and react-dom, relative imports, local resources and system fonts. Put the visible home page in app/page.jsx. Cowork supplies package.json, next.config.mjs, and a default root layout if you omit one. Return only a JSON object with a files array. Each entry has a path and the complete content of that file. Use paths under app, components, lib or public and js, jsx, css, json, svg or txt extensions. Keep the response below 80 KiB and 24 files.';
+  let issue: string | undefined;
+  let attemptedRetry = false;
+  for (const timeout of [80_000, 35_000]) {
+    if (signal.aborted) break;
+    attemptedRetry = issue !== undefined;
+    const system = issue ? `${instructions}\nPrevious attempt: ${issue} Produce a compact, complete version using app/page.jsx and only the essential supporting files. Omit a custom layout unless needed.` : instructions;
+    const generated = await implementationAgent.generate(prompt, {
+      system, toolChoice: implementationToolChoice(prompt), maxSteps: 4, requestContext,
+      modelSettings: { maxOutputTokens: issue ? 8_000 : 12_000 },
+      providerOptions: { openrouter: { reasoning: { effort: 'low' } } },
+      structuredOutput: { schema: project, jsonPromptInjection: 'auto', errorStrategy: 'warn' },
+      abortSignal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+      requireToolApproval: requireToolApproval(requestContext?.getRaw('toolGrants') as ToolGrant[] | undefined),
+      autoResumeSuspendedTools: false, runId: workspaceRunId(task.WorkspaceID),
+    });
+    if (generated.tripwire) throw new Error(guardrailReply(generated.tripwire));
+    if (generated.finishReason === 'suspended') throw new Error(webApprovalRequired);
+    if (generated.finishReason === 'content-filter') throw new Error(guardrailMessages.moderation);
+    if (generated.finishReason === 'aborted') {
+      issue = 'The model ran out of time.';
+    } else if (generated.finishReason === 'error') {
+      issue = 'The model provider did not complete the response.';
+    } else {
+      try {
+        // Read the final text so output guardrail redactions also apply to the saved source.
+        return readNextProject(generated.text);
+      } catch (error) {
+        if (!(error instanceof NextProjectSourceError)) throw error;
+        issue = generated.finishReason === 'length' ? 'The response was cut off.' : error.message;
+      }
+    }
+  }
+  const outcome = attemptedRetry ? 'failed after retrying' : 'failed';
+  throw new Error(`Next.js source generation ${outcome}. ${issue ?? 'The task ran out of time.'}`);
+}
+
+export async function implementNextProject(task: Task, plan: string, requestContext?: RequestContext) {
+  const signal = AbortSignal.timeout(135_000);
+  const source = await generateNextProject(task, plan, AbortSignal.any([signal, AbortSignal.timeout(110_000)]), requestContext);
+  return runNextProject(task.ID, source, signal);
 }
 
 async function runNextProject(taskID: string, source: ProjectFile[], signal: AbortSignal) {
