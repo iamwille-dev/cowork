@@ -184,6 +184,7 @@ export async function respondFromChannel(
   let updatedMemory: string[] | undefined;
   const writes = new Map<string, ReturnType<WorkspaceWrite>>();
   const confirmations: string[] = [];
+  let taskCreationConfirmed = false;
   const displayZone = timeZone ?? 'UTC';
   const formatDue = (value: string, timeZone: string) => new Intl.DateTimeFormat('en-CA', {
     timeZone, dateStyle: 'medium', timeStyle: 'short',
@@ -236,6 +237,7 @@ export async function respondFromChannel(
       }
       const previewUrl = taskPreviewUrl(task);
       confirmations.push(taskConfirmation(task, previewUrl));
+      taskCreationConfirmed = true;
       return { id: task.ID, status: task.Status, error: task.Error, ...(previewUrl && { previewUrl }) };
     })().catch(() => failure);
     writes.set(key, operation);
@@ -316,7 +318,7 @@ export async function respondFromChannel(
       confirmations.push(result?.ok ? 'Agent memory updated.' : 'Cowork could not confirm the memory update. Check your saved memory before retrying.');
     }
     const approvalCard = approval && await requestChannelApproval(actor, approval, displayZone);
-    return { Reply: [normalizeChannelReply(reply), confirmations.join('\n')].filter(Boolean).join('\n\n'),
+    return { Reply: [taskCreationConfirmed ? '' : normalizeChannelReply(reply), confirmations.join('\n')].filter(Boolean).join('\n\n'),
       ...(approvalCard && { ApprovalCard: approvalCard }) };
   } catch (error) {
     if (confirmations.length) return { Reply: confirmations.join('\n') };

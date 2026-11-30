@@ -1,5 +1,5 @@
-import { driveReadToolIDs } from '../tools/drive.ts';
-import { developer, liveModel } from '../agents/index.ts';
+import { liveModel } from '../agents/index.ts';
+import { implementationAgent, implementationToolChoice } from './implementation-agent.ts';
 import { guardrailReply } from '../guardrails/feedback.ts';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import type { RequestContext } from '@mastra/core/request-context';
@@ -107,13 +107,18 @@ const execute = createStep({
     };
 
     try {
+      const requestsNextJs = /\bNext\.js\b/i.test(task.Title) ||
+        /\b(?:use|using|in|with|built in)\s+Next\.js\b/i.test(task.Brief);
+      if (requestsNextJs && (runner === fixtureRunner || runner.standalone)) {
+        throw new Error('This task needs a sandbox runner that can build Next.js projects. The current runner supports standalone HTML previews.');
+      }
       let plan: string;
       if (liveModel) {
         const brief = [task.Title, task.Brief, task.Repository && `Repository: ${task.Repository}`, task.UI && 'Include a UI screenshot.']
           .filter(Boolean).join('\n\n');
-        const planned = await developer.generate(brief, {
+        const planned = await implementationAgent.generate(brief, {
           system: 'Write an implementation plan in Markdown, with verification and acceptance criteria.',
-          activeTools: requestContext?.getRaw('driveRequest') ? driveReadToolIDs : [], maxSteps: 4, requestContext, abortSignal: AbortSignal.timeout(24_000),
+          toolChoice: implementationToolChoice(brief), maxSteps: 4, requestContext, abortSignal: AbortSignal.timeout(24_000),
           requireToolApproval: requireToolApproval(requestContext?.getRaw('toolGrants') as ToolGrant[] | undefined),
           autoResumeSuspendedTools: false,
           runId: workspaceRunId(task.WorkspaceID),

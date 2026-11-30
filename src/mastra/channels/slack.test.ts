@@ -221,6 +221,10 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
         assert.deepEqual(actor.Data, { Revision: 'r1', Items: ['Prefers short replies.', 'Works in Eastern time.'] });
         return Response.json({ saved: true });
       }
+      case '/internal/channel-tools/task':
+        return Response.json({ workspace: { Tasks: [{
+          ID: 'new-task', Title: 'Build Next.js landing page', Status: 'Blocked', Error: 'A Next.js runner is required.',
+        }] } }, { headers: { 'X-Cowork-Record-Id': 'new-task' } });
       case '/internal/channel-tools/task/find': {
         const actor = JSON.parse(String(init?.body));
         assert.equal(actor.WorkspaceID, workspace);
@@ -487,6 +491,15 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       const prompt = String(message.contents);
       modelCalls.push(agent.ID + ': ' + prompt);
       assert.equal(memory.thread, memory.resource);
+      if (prompt.includes('Build Next.js landing page')) {
+        const { createTask } = await registered.listTools({ requestContext });
+        assert.ok(createTask.execute);
+        const result = await createTask.execute({
+          title: 'Build Next.js landing page', brief: 'Build it in Next.js.', changesUI: true,
+        }, { requestContext });
+        assert.deepEqual(result, { id: 'new-task', status: 'Blocked', error: 'A Next.js runner is required.' });
+        return { text: Promise.resolve('The old preview is ready for review.'), fullStream: [] };
+      }
       if (prompt.includes('7am eastern')) {
         assert.match(system, /without asking for confirmation/);
         assert.deepEqual(requestContext.getRaw('agentMemory'), ['Prefers short replies.']);
@@ -579,6 +592,14 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       await Promise.all(turns);
       assert.match(customPosts.get('Bearer ' + pending.app.token)?.get('markdown_text') ?? '',
         /Unread Gmail digest.*Repeats daily.*7:00.*America\/New_York.*visible only to you[\s\S]*Agent memory updated/);
+      const buildDM = { ...digestDM, event_id: 'EBUILDDM',
+        event: { ...digestDM.event, ts: '1700000000.000007', text: 'Build Next.js landing page' },
+      };
+      assert.equal((await send(pending.app.webhook, buildDM, pending.app.secret)).status, 200);
+      await Promise.all(turns);
+      assert.equal(customPosts.get('Bearer ' + pending.app.token)?.get('markdown_text'),
+        'Task created: Build Next.js landing page · Blocked. A Next.js runner is required.');
+
     }
   }
   assert.equal(rotations, 1);

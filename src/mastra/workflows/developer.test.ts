@@ -31,6 +31,7 @@ test('publishes a stable preview and restores the saved changes when the sandbox
     export function stop() { sandboxes.clear(); }
     export function failToStart() { healthy = false; }
     export default {
+      supports(task) { return !task.Title.startsWith('Build Next.js'); },
       async create(task, directory, options) {
         const sandbox = options?.replacement ? ++replacements : 0;
         sandboxes.set(task.ID, sandbox);
@@ -58,9 +59,21 @@ test('publishes a stable preview and restores the saved changes when the sandbox
   `);
 
   const { developerWorkflow, dataRoot, openSandboxPreview } = await import('./developer.ts');
+  const { standaloneDocument } = await import('./standalone.ts');
+  assert.equal(standaloneDocument('Here is the page:\n```html\n<html lang="en"><body>Test</body></html>\n```'),
+    '<!doctype html>\n<html lang="en"><body>Test</body></html>');
+  assert.equal(standaloneDocument('<html lang="en"><body>Unfinished'), undefined);
   const runner = await import(runnerPath);
   const task = { ID: 'a'.repeat(48), Title: 'Update API', Brief: 'Changed source', Repository: 'https://repository.example/main', UI: false };
   const run = async (ID: string) => (await developerWorkflow.createRun()).start({ inputData: { ...task, ID }, requestContext: new RequestContext() });
+  const unsupported = await (await developerWorkflow.createRun()).start({
+    inputData: { ...task, ID: 'c'.repeat(48), Title: 'Build Next.js landing page', Repository: '', UI: true },
+    requestContext: new RequestContext(),
+  });
+  assert.equal(unsupported.status, 'success');
+  if (unsupported.status !== 'success') assert.fail('Workflow returned no result.');
+  assert.match(unsupported.result.Error, /needs a sandbox runner that can build Next.js projects/);
+  assert.deepEqual(unsupported.result.Artifacts, []);
   const result = await run(task.ID);
   assert.equal(result.status, 'success');
   if (result.status !== 'success') assert.fail('Workflow returned no result.');
