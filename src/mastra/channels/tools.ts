@@ -3,10 +3,11 @@ import { channelAgents, type ChannelAgent } from './agents.ts';
 import type { Mastra } from '@mastra/core';
 import { RequestContext } from '@mastra/core/request-context';
 import { workspaceAgentRole } from '../agents/roles.ts';
+import { restoreWorkspaceAgent } from '../agents/index.ts';
 import { checkChatScope } from '../classifiers/agent-request.ts';
 import { guardrailReply } from '../guardrails/feedback.ts';
 import { conversationContext } from '../guardrails/input.ts';
-import { participantMessage, sharedChannelMemory } from '../memory/multi-user-thread.ts';
+import { inChannelThread, participantMessage, sharedChannelMemory } from '../memory/multi-user-thread.ts';
 import { updateAgentMemory } from '../agent-memory.ts';
 import { bindDrive } from '../tools/drive.ts';
 import { bindDockerSandbox } from '../docker-workspace.ts';
@@ -17,6 +18,8 @@ import { gmailDigestScheduleInstructions, gmailDigestScheduleUnavailable, schedu
 import { channelReplyGuidance, normalizeChannelReply } from './format.ts';
 import { telegramBridgeSecret } from './telegram-auth.ts';
 import { previewLink, taskPreviewUrl } from '../task-preview.ts';
+import { pendingToolApproval, requireToolApproval, workspaceRunId, type ToolApprovalRequest, type ToolApprovalResume, type ToolGrant } from '../approvals.ts';
+import type { ChannelApprovalCard, ChannelDecision } from './tool-approvals.ts';
 
 export type SlackAgentKey = ChannelAgent | '' | `agent:${string}`;
 
@@ -28,6 +31,7 @@ export type ChannelActor = {
   Installation: string;
   Conversation: string;
   ThreadID?: string;
+  Topic?: string;
   SenderID: string;
   Author: string;
   VerifiedSlackEmail?: string;
@@ -42,6 +46,7 @@ type ToolContext = AgentConnectionContext & {
   GmailDigestBlocker?: string;
   DriveGrant?: string;
   PrivateMemory?: { Revision: string; Items: string[] | null };
+  ToolGrants?: ToolGrant[];
 };
 type TaskResult = {
   ID: string;
@@ -55,14 +60,15 @@ type TaskResult = {
   Artifacts?: { Name: string; URL: string }[];
 };
 
-function bridge(actor: ChannelActor, operation: 'available' | 'context' | 'slack-message' | 'memory' | 'task/find' | Parameters<WorkspaceWrite>[0], Data?: Record<string, unknown>) {
+type ApprovalOperation = 'approval/request' | 'approval/prompt' | 'approval/claim' | 'approval/finish';
+function bridge(actor: ChannelActor, operation: 'available' | 'context' | 'slack-message' | 'memory' | 'task/find' | ApprovalOperation | Parameters<WorkspaceWrite>[0], Data?: Record<string, unknown>) {
   const key = process.env.MASTRA_ENCRYPTION_KEY?.trim() ?? '';
   const secret = actor.Channel === 'slack'
     ? createHash('sha256').update('cowork-slack-tools\0').update(key).digest('hex')
     : telegramBridgeSecret();
   if (!secret) throw new Error('Channel tool bridge unavailable.');
   const { VerifiedSlackEmail, ...participant } = actor;
-  const verifyGmailOwner = operation === 'context' || operation === 'memory' || operation === 'task/find' || operation === 'task/schedule/update' || (operation === 'task/schedule' && Boolean(Data?.GmailConnectionID));
+  const verifyGmailOwner = operation.startsWith('approval/') || operation === 'context' || operation === 'memory' || operation === 'task/find' || operation === 'task/schedule/update' || (operation === 'task/schedule' && Boolean(Data?.GmailConnectionID));
   return fetch('http://127.0.0.1:4000/internal/channel-tools/' + operation, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
@@ -100,30 +106,77 @@ const progressLabels: Record<string, string> = {
   updateTask: 'is updating a Cowork task…',
 };
 
+type ChannelTurn = { Reply: string; ApprovalCard?: ChannelApprovalCard };
+type ChannelExecution = {
+  installationActive?: () => Promise<boolean>;
+  progress?: (status: string, agentName: string) => void;
+  telegramThreadId?: string;
+  timeZone?: string;
+  resume?: ToolApprovalResume;
+};
+
+async function requestChannelApproval(actor: ChannelActor, approval: ToolApprovalRequest, timeZone: string) {
+  const response = await bridge(actor, 'approval/request', { ...approval, Args: {}, TimeZone: timeZone });
+  if (!response.ok) throw new Error('Cowork could not save the tool approval.');
+  const { ID } = await response.json() as { ID: string };
+  const preview = JSON.stringify(approval.Args, null, 2);
+  return { ID, Tool: approval.Tool, Scope: approval.Scope,
+    Preview: preview.length > 1600 ? preview.slice(0, 1600) + '\n… Inputs shortened for this channel.' : preview === '{}' ? undefined : preview };
+}
+
+export async function recordSlackApprovalPrompt(actor: ChannelActor, id: string, promptId: string) {
+  const response = await bridge(actor, 'approval/prompt', { ID: id, PromptID: promptId });
+  if (!response.ok) throw new Error('Cowork could not link the approval to its Slack message.');
+}
+
+export async function resolveChannelApproval(mastra: Mastra, actor: ChannelActor, id: string, decision: ChannelDecision, {
+  installationActive, promptId, claimed,
+}: { installationActive: () => Promise<boolean>; promptId?: string; claimed: (conversation: string) => Promise<unknown> }) {
+  if (!await installationActive()) return;
+  const response = await bridge(actor, 'approval/claim', { ID: id, Decision: decision, PromptID: promptId });
+  if (!response.ok) {
+    const { error } = await response.json().catch(() => ({})) as { error?: string };
+    return { error: error || 'Cowork could not accept this decision.' };
+  }
+  const claim = await response.json() as { Resume: ToolApprovalResume; Conversation: string; ThreadID?: string; TimeZone?: string };
+  const requester = { ...actor, Conversation: claim.Conversation, ThreadID: claim.ThreadID };
+  await claimed(claim.Conversation).catch(() => undefined);
+  const memory = sharedChannelMemory({ ...requester, Conversation: requester.Topic ?? requester.Conversation, ThreadID: undefined });
+  return inChannelThread(memory.thread, async () => {
+    let turn: ChannelTurn | undefined;
+    try {
+      turn = await respondFromChannel(mastra, requester, [], {
+        installationActive, resume: claim.Resume, timeZone: claim.TimeZone, telegramThreadId: claim.ThreadID,
+      });
+    } catch {
+      turn = { Reply: 'I couldn’t finish after your decision. Check the tool outcome before trying again.' };
+    }
+    await bridge(requester, 'approval/finish', { ID: id, Reply: (turn?.Reply ?? '').slice(0, 3000) }).catch(() => undefined);
+    return { turn, requester };
+  });
+}
+
 export async function respondFromChannel(
   mastra: Mastra,
   actor: ChannelActor,
   history: ChannelMessage[] | (() => Promise<ChannelMessage[]>),
-  { installationActive = async () => true, progress, telegramThreadId, timeZone }: {
-    installationActive?: () => Promise<boolean>;
-    progress?: (status: string, agentName: string) => void;
-    telegramThreadId?: string;
-    timeZone?: string;
-  } = {},
-) {
-  if (Array.isArray(history) && !history.length) return;
+  { installationActive = async () => true, progress, telegramThreadId, timeZone, resume }: ChannelExecution = {},
+): Promise<ChannelTurn | undefined> {
+  if (!resume && Array.isArray(history) && !history.length) return;
   if (!await installationActive()) return;
   const [messages, response] = await Promise.all([
     typeof history === 'function' ? history() : history,
     bridge(actor, 'context'),
   ]);
-  const latest = messages.at(-1);
+  const latest = resume ? { Text: '' } : messages.at(-1);
   if (!latest) return;
   if (!response.ok) throw new Error('Cowork could not load channel tools.');
   const context = await response.json() as ToolContext;
   const access = actor.Channel === 'slack' ? agentConnection(context).catch(() => undefined) : undefined;
-  const scope = await checkChatScope(context.Role, messages);
-  if (!scope.allowed) return scope.message;
+  if (!resume) {
+    const scope = await checkChatScope(context.Role, messages);
+    if (!scope.allowed) return { Reply: scope.message };
+  }
   const requestContext = new RequestContext<{ workspaceWrite: WorkspaceWrite; workspaceFindTasks: WorkspaceFindTasks }>();
   bindDrive(requestContext, context.DriveGrant);
   const personalMemory = context.PrivateMemory;
@@ -226,30 +279,47 @@ export async function respondFromChannel(
     const options = { requestContext, maxSteps: 5, memory,
       system: `${system} ${gmailInstructions} ${privateInstructions} ${channelReplyGuidance} Working memory is shared by this conversation’s participants. Save only shared project facts and decisions. Keep private memory and connected tool results out of shared working memory.`,
       toolsets, context: conversationContext(messages.slice(0, -1)),
+      requireToolApproval: requireToolApproval(resume?.Declined ? context.ToolGrants?.filter(({ Tool }) => Tool !== resume.Tool) : context.ToolGrants),
+      autoResumeSuspendedTools: false, toolCallConcurrency: 1,
+      runId: workspaceRunId(actor.WorkspaceID),
     };
     let reply: string;
-    if (progress) {
+    let approval: ToolApprovalRequest | undefined;
+    if (resume) {
+      const restored = restoreWorkspaceAgent(mastra, context.Role);
+      const resumeOptions = { ...options, runId: resume.RunID, toolCallId: resume.ToolCallID };
+      const result = await (resume.Declined ? restored.declineToolCallGenerate({
+        ...resumeOptions, reason: 'The requester declined this tool. Do not retry it in this turn.',
+      }) : restored.approveToolCallGenerate(resumeOptions));
+      if (result.tripwire) return { Reply: [...confirmations, guardrailReply(result.tripwire)].join('\n\n') };
+      reply = result.text;
+      if (result.finishReason === 'suspended') approval = pendingToolApproval(result);
+    } else if (progress) {
       const result = await agent.stream(input, options);
       for await (const event of result.fullStream) {
-        if (event.type === 'tripwire') return [...confirmations, guardrailReply(event.payload)].join('\n\n');
+        if (event.type === 'tripwire') return { Reply: [...confirmations, guardrailReply(event.payload)].join('\n\n') };
+        if (event.type === 'tool-call-approval') approval = pendingToolApproval({ runId: result.runId, suspendPayload: event.payload });
         if (event.type === 'tool-call' && Object.hasOwn(progressLabels, event.payload.toolName)) {
           progress(progressLabels[event.payload.toolName], name);
         }
       }
       reply = await result.text;
-      if (result.tripwire) return [...confirmations, guardrailReply(result.tripwire)].join('\n\n');
+      if (result.tripwire) return { Reply: [...confirmations, guardrailReply(result.tripwire)].join('\n\n') };
     } else {
       const result = await agent.generate(input, options);
-      if (result.tripwire) return [...confirmations, guardrailReply(result.tripwire)].join('\n\n');
+      if (result.tripwire) return { Reply: [...confirmations, guardrailReply(result.tripwire)].join('\n\n') };
       reply = result.text;
+      if (result.finishReason === 'suspended') approval = pendingToolApproval(result);
     }
     if (updatedMemory && personalMemory && await installationActive()) {
       const result = await bridge(actor, 'memory', { Revision: personalMemory.Revision, Items: updatedMemory }).catch(() => undefined);
       confirmations.push(result?.ok ? 'Agent memory updated.' : 'Cowork could not confirm the memory update. Check your saved memory before retrying.');
     }
-    return [normalizeChannelReply(reply), confirmations.join('\n')].filter(Boolean).join('\n\n');
+    const approvalCard = approval && await requestChannelApproval(actor, approval, displayZone);
+    return { Reply: [normalizeChannelReply(reply), confirmations.join('\n')].filter(Boolean).join('\n\n'),
+      ...(approvalCard && { ApprovalCard: approvalCard }) };
   } catch (error) {
-    if (confirmations.length) return confirmations.join('\n');
+    if (confirmations.length) return { Reply: confirmations.join('\n') };
     throw error;
   } finally {
     await releaseSandbox?.();

@@ -1,16 +1,25 @@
+'use client';
+
 import {
-  AssistantRuntimeProvider, ComposerPrimitive, MessagePrimitive, ThreadPrimitive,
-  useAuiState, useExternalStoreRuntime, type ThreadMessageLike,
-} from '@assistant-ui/react';
+  CopilotChatView, CopilotKitProvider, type CopilotChatAssistantMessage, type CopilotChatUserMessage,
+  type Message as CopilotMessage,
+} from '@copilotkit/react-core/v2';
 import { useChat } from '@chat-adapter/web/react';
-import { SparklesIcon } from '@heroicons/react/24/outline';
-import { useRef, useState } from 'react';
-import { buttonClassName } from './app/components/button';
+import { ClipboardDocumentListIcon, ClockIcon, SparklesIcon } from '@heroicons/react/24/outline';
+import { createContext, useContext, useId, useRef, useState, type ComponentProps } from 'react';
+import { Button } from './app/components/button';
 import { fieldClassName } from './app/components/input';
 import { CopyReply, ReplyMarkdown } from './app/components/reply-markdown';
-import { ConversationTaskReview, type Task } from './app/components/tasks';
+import { ConversationTaskReview, type Task, type TaskReviewDecision } from './app/components/tasks';
+import type { Message } from './conversations';
 
-type WorkspaceMessage = { Author: string; Text: string; At: string; SenderID?: string; Agent?: boolean };
+export type ActionApproval = {
+  ID: string; Status: string; Repository?: string; Title?: string; Body?: string;
+  ConnectionLabel?: string; IssueURL?: string; Failure?: string; Tool?: string; Scope?: string;
+  Args?: Record<string, unknown>; Decision?: ActionDecision;
+};
+export type ActionDecision = 'always' | 'once' | 'decline';
+
 type ConversationProps = {
   role: string;
   agentName?: string;
@@ -20,39 +29,106 @@ type ConversationProps = {
   readOnly?: boolean;
   readOnlyMessage?: string;
   channel?: 'Slack' | 'Telegram';
-  messages: WorkspaceMessage[];
+  busy?: boolean;
+  messages: Message[];
   tasks?: Task[];
+  approvals?: ActionApproval[];
+  decideApproval?: (approval: ActionApproval, decision: ActionDecision) => Promise<void>;
+  reviewTask?: (task: Task, decision: TaskReviewDecision, feedback?: string) => Promise<void>;
   send: (transport: () => Promise<void>) => Promise<void>;
 };
+
+type ConversationMeta = Pick<ConversationProps, 'busy' | 'decideApproval'> & {
+  messages: Map<string, Message>;
+  approvals: Map<string, ActionApproval>;
+};
+const ConversationContext = createContext<ConversationMeta | null>(null);
 
 function AgentMark({ className = '' }: { className?: string }) {
   return <span className={`chat-agent-mark ${className}`} aria-hidden="true"><SparklesIcon /></span>;
 }
 
-function ConversationMessage() {
-  const message = useAuiState((state) => state.message);
-  const date = message.createdAt?.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
-  const author = String(message.metadata?.custom?.author ?? '');
-  const agent = message.role === 'assistant';
+function ToolApproval({ approval, busy, decide }: {
+  approval: ActionApproval; busy?: boolean;
+  decide?: (approval: ActionApproval, decision: ActionDecision) => Promise<void>;
+}) {
+  const label = useId();
+  const [sending, setSending] = useState<ActionDecision>();
+  const [error, setError] = useState('');
+  const pending = approval.Status === 'Pending';
+  const showActions = pending && decide;
+  const { Args: args, Scope: scope, Tool: tool } = approval;
+  const github = tool === 'github_create_issue' || Boolean(approval.Repository);
+  const toolName = tool?.replace(/^mastra_/, '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ').toLowerCase();
+  const heading = github ? 'Create GitHub issue' : toolName ? toolName[0].toUpperCase() + toolName.slice(1) : 'Tool approval';
+  const repository = approval.Repository || (typeof args?.owner === 'string' && typeof args?.repo === 'string' ? `${args.owner}/${args.repo}` : '');
+  const title = approval.Title || (typeof args?.title === 'string' ? args.title : '');
+  const draft = typeof args?.body === 'string' ? args.body : approval.Body;
+  const connection = approval.ConnectionLabel || (typeof args?.connection_id === 'string' ? args.connection_id : '');
+  const grantScope = scope?.startsWith('arguments:') ? 'this exact request' : scope?.startsWith('connection:')
+    ? 'this tool and connected account' : 'this tool';
+  async function submit(decision: ActionDecision) {
+    if (!decide || sending || busy) return;
+    setSending(decision);
+    setError('');
+    try { await decide(approval, decision); }
+    catch (failure) { setError((failure as Error).message); }
+    finally { setSending(undefined); }
+  }
+  return <section className="chat-approval panel" aria-labelledby={label}>
+    <div className="chat-approval-heading">
+      <h3 id={label}>{heading}</h3>
+      <span role="status" className={'status ' + (pending ? 'attention' : approval.Status === 'Approved' ? 'review' : 'open')}>
+        {pending ? 'Approval required' : approval.Status === 'Running' ? 'Resuming…'
+          : approval.Status === 'Approved' && approval.Decision === 'always' ? 'Always approved' : approval.Status}
+      </span>
+    </div>
+    {github && repository ? <>
+      <p className="chat-approval-target">{repository}{connection && <> · {connection}</>}</p>
+      <strong>{title}</strong>
+      {draft && <div className="chat-approval-draft" tabIndex={0} aria-label="Proposed issue body">{draft}</div>}
+    </> : args && Object.keys(args).length > 0 &&
+      <pre className="chat-approval-draft" tabIndex={0} aria-label="Tool inputs">{JSON.stringify(args, null, 2)}</pre>}
+    {approval.Failure && <p className="task-error">{approval.Failure}</p>}
+    {approval.Status === 'Outcome unknown' && <p>Check the outcome before running this tool again.</p>}
+    {approval.IssueURL && <a href={approval.IssueURL} target="_blank" rel="noopener">Open issue in GitHub</a>}
+    {showActions && <>
+      <p className="chat-approval-target">Always approve applies to {grantScope} for you in this workspace.</p>
+      <div className="chat-approval-actions">
+        <Button disabled={busy || Boolean(sending)} onClick={() => void submit('once')}>{sending === 'once' ? 'Approving…' : 'Approve once'}</Button>
+        <Button variant="quiet" disabled={busy || Boolean(sending)} onClick={() => void submit('always')}>{sending === 'always' ? 'Saving…' : 'Always approve'}</Button>
+        <Button variant="quiet" disabled={busy || Boolean(sending)} onClick={() => void submit('decline')}>Decline</Button>
+      </div>
+    </>}
+    {error && <p className="task-error" role="alert">{error}</p>}
+  </section>;
+}
+
+function ConversationMessage({ message }: { message: { id: string; role: 'assistant' | 'user' } }) {
+  const context = useContext(ConversationContext);
+  const record = context?.messages.get(message.id);
   const body = useRef<HTMLDivElement>(null);
-  const reply = agent ? message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n\n') : '';
-  return (
-    <MessagePrimitive.Root asChild>
-      <article className={agent ? 'chat-turn chat-turn-agent' : 'chat-turn chat-turn-user'}>
-        {agent && <AgentMark />}
-        <div className="chat-turn-content">
-          <div className="chat-byline">
-            <strong>{author}</strong>
-            {date && <time dateTime={message.createdAt?.toISOString()}>{date}</time>}
-          </div>
-          <div ref={body} className="message-body">
-            <MessagePrimitive.Parts components={agent ? { Text: ReplyMarkdown } : undefined} />
-          </div>
-          {reply.trim() && <CopyReply text={reply} body={body} />}
-        </div>
-      </article>
-    </MessagePrimitive.Root>
-  );
+  if (!record) return null;
+  const createdAt = new Date(record.At);
+  const date = Number.isNaN(createdAt.valueOf()) ? undefined : createdAt.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  const agent = message.role === 'assistant';
+  return <article className={agent ? 'chat-turn chat-turn-agent' : 'chat-turn chat-turn-user'}>
+    {agent && <AgentMark />}
+    <div className="chat-turn-content">
+      <div className="chat-byline">
+        <strong>{record.Author}</strong>
+        {date && <time dateTime={record.At}>{date}</time>}
+      </div>
+      <div ref={body} className="message-body">
+        {agent ? <ReplyMarkdown text={record.Text} /> : record.Text}
+      </div>
+      {agent && record.Text.trim() && <CopyReply text={record.Text} body={body} />}
+      {record.ApprovalIDs?.map((id) => {
+        const approval = context?.approvals.get(id);
+        return approval ? <ToolApproval key={id} approval={approval} busy={context?.busy} decide={context?.decideApproval} /> : null;
+      })}
+    </div>
+  </article>;
 }
 
 const taskPrompts: Record<string, string> = {
@@ -62,92 +138,122 @@ const taskPrompts: Record<string, string> = {
   'Social Media': 'Create a task to plan next week’s posts.',
 };
 
-function ConversationStart({ role }: { role: string }) {
-  return (
-    <ThreadPrimitive.Empty>
-      <div className="chat-empty">
-        <AgentMark className="chat-agent-mark-large" />
-        <h2>What are we working on?</h2>
-        <p>Start with a question, a task, or something to remember.</p>
-        <div className="chat-suggestions">
-          <ThreadPrimitive.Suggestion prompt={taskPrompts[role] ?? 'Create a task to plan the launch.'} send={false}>
-            <span aria-hidden="true">▤</span> Draft a task
-          </ThreadPrimitive.Suggestion>
-          <ThreadPrimitive.Suggestion prompt="Remind me to review the launch tomorrow at 10 am." send={false}>
-            <span aria-hidden="true">◴</span> Set a reminder
-          </ThreadPrimitive.Suggestion>
-        </div>
-      </div>
-    </ThreadPrimitive.Empty>
-  );
+function ConversationStart({ role, select }: { role: string; select: (prompt: string) => void }) {
+  return <div className="chat-empty">
+    <AgentMark className="chat-agent-mark-large" />
+    <h2>What are we working on?</h2>
+    <p>Start with a question, a task, or something to remember.</p>
+    <div className="chat-suggestions">
+      <button type="button" onClick={() => select(taskPrompts[role] ?? 'Create a task to plan the launch.')}>
+        <ClipboardDocumentListIcon aria-hidden="true" /> Draft a task
+      </button>
+      <button type="button" onClick={() => select('Remind me to review the launch tomorrow at 10 am.')}>
+        <ClockIcon aria-hidden="true" /> Set a reminder
+      </button>
+    </div>
+  </div>;
 }
 
-export function Conversation({ role, agentName, viewer, threadId, guest, readOnly, readOnlyMessage, channel, messages, tasks = [], send }: ConversationProps) {
-  const [pending, setPending] = useState<{ message: WorkspaceMessage; before: number } | null>(null);
+function SendButton(props: ComponentProps<'button'>) {
+  return <Button {...props} className="chat-send" aria-label="Send message">Send</Button>;
+}
+
+function LatestMessages(props: ComponentProps<'button'>) {
+  return <button {...props} type="button" className="chat-latest">Latest messages</button>;
+}
+
+export function Conversation({
+  role, agentName, viewer, threadId, guest, readOnly, readOnlyMessage, channel, busy, messages, tasks = [],
+  approvals = [], decideApproval, reviewTask, send,
+}: ConversationProps) {
+  const [pending, setPending] = useState<{ message: Message; before: number } | null>(null);
+  const [draft, setDraft] = useState('');
+  const submitting = useRef(false);
+  const composer = useRef<HTMLDivElement>(null);
   const error = useRef<Error | undefined>(undefined);
   const chat = useChat({ api: '/api/web-chat', onError: (failure) => { error.current = failure; } });
-  const runtime = useExternalStoreRuntime({
-    messages: pending && messages.length === pending.before ? [...messages, pending.message] : messages,
-    convertMessage: (message: WorkspaceMessage, index?: number): ThreadMessageLike => ({
-      id: message.At + '-' + (index ?? message.Author),
+  const displayed = pending && messages.length === pending.before ? [...messages, pending.message] : messages;
+  const records = new Map<string, Message>();
+  const transcript: CopilotMessage[] = displayed.map((message, index) => {
+    const id = message.At + '-' + index;
+    records.set(id, message);
+    return {
+      id,
       role: message.Agent || (!message.SenderID && message.Author === role + ' agent') ? 'assistant' : 'user',
       content: message.Text,
-      createdAt: new Date(message.At),
-      metadata: { custom: { author: message.Author } },
-    }),
-    isRunning: Boolean(pending),
-    onNew: async (message) => {
-      if (readOnly) return;
-      const text = message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n').trim();
-      if (!text) return;
-      setPending({
-        before: messages.length,
-        message: { Author: viewer, Text: text, At: new Date().toISOString(), SenderID: 'pending' },
-      });
-      try {
-        await send(async () => {
-          error.current = undefined;
-          try {
-            await chat.sendMessage({ text }, {
-              headers: { 'X-Cowork-Time-Zone': Intl.DateTimeFormat().resolvedOptions().timeZone, 'X-Cowork-Thread': threadId, ...(guest && { 'X-Cowork-Guest': '1' }) },
-            });
-            if (error.current) throw error.current;
-          } finally {
-            chat.setMessages([]);
-          }
-        });
-      } finally {
-        setPending(null);
-      }
-    },
+    };
   });
-  return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      <ThreadPrimitive.Root className="conversation-shell">
-        <ThreadPrimitive.Viewport className="conversation-viewport" aria-label="Conversation history">
-          {!readOnly && <ConversationStart role={role} />}
-          <div className="chat-transcript" role="log" aria-label="Messages">
-            <ThreadPrimitive.Messages components={{ Message: ConversationMessage }} />
-            <ThreadPrimitive.If running>
-              <div className="chat-thinking" role="status">
+
+  async function submit(text: string) {
+    if (readOnly || busy || submitting.current || !text.trim()) return;
+    submitting.current = true;
+    setPending({ before: messages.length, message: { Author: viewer, Text: text, At: new Date().toISOString(), SenderID: 'pending' } });
+    try {
+      await send(async () => {
+        error.current = undefined;
+        try {
+          await chat.sendMessage({ text }, {
+            headers: {
+              'X-Cowork-Time-Zone': Intl.DateTimeFormat().resolvedOptions().timeZone,
+              'X-Cowork-Thread': threadId,
+              ...(guest && { 'X-Cowork-Guest': '1' }),
+            },
+          });
+          if (error.current) throw error.current;
+        } finally {
+          chat.setMessages([]);
+        }
+      });
+    } finally {
+      submitting.current = false;
+      setPending(null);
+    }
+  }
+
+  return <CopilotKitProvider runtimeUrl="/api/copilotkit" enableInspector={false} showIntelligenceIndicator={false}>
+    <ConversationContext.Provider value={{ messages: records, approvals: new Map(approvals.map((approval) => [approval.ID, approval])),
+      busy, decideApproval }}>
+      <CopilotChatView
+        messages={transcript}
+        welcomeScreen={false}
+        inputValue={draft}
+        onInputChange={setDraft}
+        isRunning={Boolean(pending)}
+        onSubmitMessage={busy || pending || readOnly ? undefined : (text) => { void submit(text); }}
+        input={{
+          textArea: { className: fieldClassName(), 'aria-label': 'Message', placeholder: 'Message your agent…', rows: 1, maxLength: 4000 },
+          sendButton: SendButton,
+          children: ({ textArea, sendButton }) => <div className="chat-composer">{textArea}{sendButton}</div>,
+        }}
+        scrollView={{ className: 'conversation-viewport', 'aria-label': 'Conversation history', scrollToBottomButton: LatestMessages }}
+        messageView={{
+          // The slot types include static members of the default components.
+          assistantMessage: ConversationMessage as typeof CopilotChatAssistantMessage,
+          userMessage: ConversationMessage as unknown as typeof CopilotChatUserMessage,
+          messageFeedback: false,
+          children: ({ messageElements }) => <>
+            {!readOnly && !transcript.length && <ConversationStart role={role} select={(text) => {
+              setDraft(text);
+              composer.current?.querySelector('textarea')?.focus();
+            }} />}
+            <div className="chat-transcript" role="log" aria-label="Messages">
+              {messageElements}
+              {pending && <div className="chat-thinking" role="status">
                 <AgentMark />
                 <span className="chat-activity" aria-hidden="true"><i /><i /><i /></span>
                 <span className="sr-only">Waiting for {agentName ?? `the ${role} agent`}</span>
-              </div>
-            </ThreadPrimitive.If>
-          </div>
-          {!guest && <ConversationTaskReview tasks={tasks} />}
-        </ThreadPrimitive.Viewport>
-        <div className="chat-dock">
-          <ThreadPrimitive.ScrollToBottom className="chat-latest" behavior="smooth">Latest messages</ThreadPrimitive.ScrollToBottom>
-          {readOnly ? <p className="px-4 py-2 text-sm">{readOnlyMessage ?? `Reply in ${channel ?? 'the linked channel'}.`}</p> : <ComposerPrimitive.Root className="chat-composer">
-            <ComposerPrimitive.Input className={fieldClassName()} aria-label="Message" placeholder="Message your agent…" rows={1} maxLength={4000} />
-            <div className="chat-composer-actions">
-              <ComposerPrimitive.Send className={buttonClassName('primary', 'chat-send')} aria-label="Send message">Send</ComposerPrimitive.Send>
+              </div>}
             </div>
-          </ComposerPrimitive.Root>}
-        </div>
-      </ThreadPrimitive.Root>
-    </AssistantRuntimeProvider>
-  );
+            {!guest && <ConversationTaskReview tasks={tasks} review={reviewTask} busy={busy} />}
+          </>,
+        }}>
+        {({ scrollView, input }) => <div className="conversation-shell">
+          <div className="chat-scroll">{scrollView}</div>
+          <div className="chat-dock" ref={composer}>
+            {readOnly ? <p className="px-4 py-2 text-sm">{readOnlyMessage ?? `Reply in ${channel ?? 'the linked channel'}.`}</p> : input}
+          </div>
+        </div>}
+      </CopilotChatView>
+    </ConversationContext.Provider>
+  </CopilotKitProvider>;
 }

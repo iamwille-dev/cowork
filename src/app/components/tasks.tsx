@@ -21,7 +21,9 @@ export type Task = {
   Artifacts?: { Name: string; URL: string }[]; ScheduledFor?: string; ScheduledTimeZone?: string;
   ScheduledStarted?: string; WorkflowStarted?: string; Recurrence?: Cadence; RunRecurrence?: Cadence; Result?: string;
   Notes?: TaskNote[]; PrivateMemberID?: string;
+  Review?: { Decision: TaskReviewDecision; By: string; Feedback?: string; At: string };
 };
+export type TaskReviewDecision = 'approve' | 'changes';
 
 export function TaskArtifacts({ task, inline = false }: { task: Task; inline?: boolean }) {
   const prefix = `/api/artifact/${task.ID}/`;
@@ -49,7 +51,10 @@ export function TaskArtifacts({ task, inline = false }: { task: Task; inline?: b
   </>;
 }
 
-export function ConversationTaskReview({ tasks }: { tasks: Task[] }) {
+export function ConversationTaskReview({ tasks, review, busy }: {
+  tasks: Task[]; busy?: boolean;
+  review?: (task: Task, decision: TaskReviewDecision, feedback?: string) => Promise<void>;
+}) {
   if (!tasks.length) return null;
   return <section className="chat-task-reviews" aria-label="Task reviews">
     {[...tasks].reverse().map((task, index) => <details className="chat-task-review panel" key={task.ID} open={index === 0}>
@@ -59,9 +64,52 @@ export function ConversationTaskReview({ tasks }: { tasks: Task[] }) {
         <AgentTaskNotes task={task} />
         {task.Result && <p className="whitespace-pre-wrap break-words">{task.Result}</p>}
         <TaskArtifacts task={task} inline />
+        {task.Review && <div className="chat-task-decision" role="status">
+          <strong>{task.Review.Decision === 'approve' ? 'Approved' : 'Changes requested'} by {task.Review.By}</strong>
+          {task.Review.Feedback && <p className="whitespace-pre-wrap break-words">{task.Review.Feedback}</p>}
+        </div>}
+        {task.Status === 'Ready for review' && review && <TaskReviewActions task={task} review={review} busy={busy} />}
       </div>
     </details>)}
   </section>;
+}
+
+function TaskReviewActions({ task, review, busy }: {
+  task: Task; busy?: boolean;
+  review: (task: Task, decision: TaskReviewDecision, feedback?: string) => Promise<void>;
+}) {
+  const [changes, setChanges] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const [sending, setSending] = useState<TaskReviewDecision>();
+  const [error, setError] = useState('');
+
+  async function submit(decision: TaskReviewDecision) {
+    if (busy || sending) return;
+    setSending(decision);
+    setError('');
+    try { await review(task, decision, decision === 'changes' ? feedback.trim() : undefined); }
+    catch (failure) { setError((failure as Error).message); }
+    finally { setSending(undefined); }
+  }
+
+  return <div className="chat-task-decision">
+    {changes ? <form className="stack" onSubmit={(event) => {
+      event.preventDefault();
+      if (feedback.trim()) void submit('changes');
+    }}>
+      <label>What should change?
+        <Textarea rows={3} maxLength={4000} value={feedback} onChange={(event) => setFeedback(event.target.value)} autoFocus required />
+      </label>
+      <div className="chat-approval-actions">
+        <Button type="submit" disabled={busy || Boolean(sending) || !feedback.trim()}>{sending === 'changes' ? 'Saving…' : 'Send feedback'}</Button>
+        <Button variant="quiet" disabled={busy || Boolean(sending)} onClick={() => { setChanges(false); setError(''); }}>Cancel</Button>
+      </div>
+    </form> : <div className="chat-approval-actions">
+      <Button disabled={busy || Boolean(sending)} onClick={() => void submit('approve')}>{sending === 'approve' ? 'Saving…' : 'Approve task'}</Button>
+      <Button variant="quiet" disabled={busy || Boolean(sending)} onClick={() => { setChanges(true); setError(''); }}>Request changes</Button>
+    </div>}
+    {error && <p className="task-error" role="alert">{error}</p>}
+  </div>;
 }
 
 function AgentTaskNotes({ task, className }: { task: Task; className?: string }) {

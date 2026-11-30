@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { connection } from 'next/server';
 import { CoworkAuth } from './components/clerk-auth';
+import '@copilotkit/react-core/v2/styles.css';
 import './globals.css';
 
 export const metadata: Metadata = {

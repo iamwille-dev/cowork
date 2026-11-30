@@ -4,6 +4,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { CallToolResultSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { jsonSchema } from 'ai';
 import { z } from 'zod';
+import { confirmedGitHubIssue, githubIssueApproval, githubIssueInput, type GitHubIssueApproval } from '../approvals.ts';
 
 const connectionList = z.object({ connections: z.array(z.object({
   id: z.string(), kind: z.string(), label: z.string().optional(), login: z.string().optional(), email: z.string().optional(),
@@ -137,6 +138,11 @@ export async function agentConnection({
   })]));
 
   return {
+    hasToolFor: (name: string, id: string) => Boolean(permitted(name, id)),
+    connectionLabel: (id: string) => {
+      const account = connections.find((entry) => entry.id === id);
+      return (account?.label || account?.login)?.slice(0, 120);
+    },
     connection: connections.length ? {
       connect,
       hasTools: (...names) => names.every((name) => access.has(name)),
@@ -150,4 +156,29 @@ export async function agentConnection({
       }),
     }) },
   };
+}
+
+export async function executeApprovedAction(input: AgentConnectionContext & { Approval: GitHubIssueApproval }) {
+  const action = input.Approval;
+  if (action?.Kind !== githubIssueApproval) return { Error: 'This action is unavailable.' };
+  const parsed = githubIssueInput.safeParse({
+    connection_id: action.ConnectionID, owner: action.Owner, repo: action.Repo,
+    title: action.Title, body: action.Body,
+  });
+  if (!parsed.success) return { Error: 'This approval contains an invalid GitHub issue.' };
+  const access = await agentConnection(input);
+  if (!access.connection?.hasTools(githubIssueApproval)) return { Error: 'GitHub issue creation is no longer available.' };
+  if (!access.hasToolFor(githubIssueApproval, parsed.data.connection_id)) return { Error: 'The selected GitHub account is no longer available.' };
+  try {
+    const result = await access.connection.connect((client) => client.callTool(
+      { name: githubIssueApproval, arguments: parsed.data }, undefined, { timeout: 12_000 },
+    ));
+    const number = confirmedGitHubIssue(result.structuredContent);
+    if (!result.isError && number) {
+      return { IssueNumber: number };
+    }
+  } catch {
+    // Without confirmation a remote write may have succeeded.
+  }
+  return {};
 }

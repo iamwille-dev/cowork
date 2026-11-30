@@ -1,4 +1,5 @@
-import { MarkdownTextPrimitive } from '@assistant-ui/react-markdown';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { CheckIcon, DocumentDuplicateIcon, ExclamationCircleIcon } from '@heroicons/react/24/outline';
 import type { Element, ElementContent, Root } from 'hast';
 import { useEffect, useState, type ComponentProps, type RefObject } from 'react';
@@ -137,6 +138,8 @@ export function CopyReply({ text, body }: { text: string; body: RefObject<HTMLDi
 const replyComponents = { span: ReplySpan };
 const replyPlugins = [groupReplyLines];
 
-export function ReplyMarkdown() {
-  return <MarkdownTextPrimitive components={replyComponents} rehypePlugins={replyPlugins} disallowedElements={['img']} />;
+export function ReplyMarkdown({ text }: { text: string }) {
+  return <Markdown components={replyComponents} remarkPlugins={[remarkGfm]} rehypePlugins={replyPlugins} disallowedElements={['img']}>
+    {text}
+  </Markdown>;
 }

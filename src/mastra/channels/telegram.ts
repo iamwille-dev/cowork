@@ -2,19 +2,25 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { TelegramAdapter, createTelegramAdapter, type TelegramMessage } from '@chat-adapter/telegram';
 import type { Mastra } from '@mastra/core';
-import type { ChannelHandler, SlashCommandChannelHandler } from '@mastra/core/channels';
-import type { ChatInstance, WebhookOptions } from 'chat';
+import type { ActionChannelHandler, ChannelHandler, SlashCommandChannelHandler } from '@mastra/core/channels';
+import type { CardElement, ChatInstance, WebhookOptions } from 'chat';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { workspaceAgentRole } from '../agents/roles.ts';
 import { inChannelThread, sharedChannelMemory } from '../memory/multi-user-thread.ts';
 import { roleAgentId } from './agents.ts';
 import { telegramBridgeSecret } from './telegram-auth.ts';
+import { resolveChannelApproval } from './tools.ts';
+import { readApprovalAction, toolApprovalCard, type ChannelApprovalCard } from './tool-approvals.ts';
 
-type Installation = { WorkspaceID: string; Agent: string; Role: string; Version: string; Token: string; Username: string };
+type Installation = {
+  WorkspaceID: string; Agent: string; Role: string; Version: string; Token: string; Username: string;
+  WebhookURL?: string; ApprovalCallbacks?: boolean;
+};
 const delivery = new AsyncLocalStorage<Installation>();
 const installationIdPattern = /^[a-f0-9]{48}$/;
 const webhookRoute = '/api/agents/:agent/channels/telegram/webhook';
+const approvalCallbacks = new Map<string, Promise<void>>();
 
 export function telegramInstallationId() {
   return delivery.getStore()?.Version;
@@ -60,7 +66,7 @@ export class CoworkTelegramAdapter extends TelegramAdapter {
       secretToken: secret,
       mentionOnReply: true,
       persistThreadHistory: false,
-      longPolling: { allowedUpdates: ['message'], limit: 1, deleteWebhook: false },
+      longPolling: { allowedUpdates: ['message', 'callback_query'], limit: 1, deleteWebhook: false },
     });
     try {
       await adapter.initialize(this.sdkInstance);
@@ -96,8 +102,36 @@ function telegramMessage(raw: unknown) {
     ? message : undefined;
 }
 
+async function enableApprovalCallbacks(installation: Installation) {
+  const { WebhookURL, Version, Token } = installation;
+  if (!WebhookURL || installation.ApprovalCallbacks) return;
+  const previous = approvalCallbacks.get(Version);
+  if (previous) return previous;
+  const upgrade = (async () => {
+    const secret = telegramBridgeSecret();
+    if (!secret) throw new Error('Telegram webhook signing is unavailable.');
+    const api = `https://api.telegram.org/bot${Token}/`;
+    const response = await fetch(api + 'getWebhookInfo', { signal: AbortSignal.timeout(5000) });
+    const current = await response.json() as { ok?: boolean; result?: { url?: string; allowed_updates?: string[] } };
+    if (!current.ok || current.result?.url !== WebhookURL) throw new Error('The Telegram webhook changed.');
+    if (current.result.allowed_updates?.includes('callback_query')) return;
+    const registration = await fetch(api + 'setWebhook', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: WebhookURL, secret_token: webhookSecret(Version, secret),
+        allowed_updates: [...new Set([...(current.result.allowed_updates ?? ['message']), 'message', 'callback_query'])],
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!(await registration.json() as { ok?: boolean }).ok) throw new Error('Could not enable Telegram approvals.');
+  })();
+  approvalCallbacks.set(Version, upgrade);
+  try { await upgrade; }
+  catch (error) { approvalCallbacks.delete(Version); throw error; }
+}
+
 async function replyFor(installation: Installation, message: TelegramMessage, topic: string,
-  text: string, reply: boolean, post: (text: string) => Promise<unknown>,
+  text: string, reply: boolean, post: (message: string | CardElement) => Promise<unknown>,
 ) {
   const { WorkspaceID, Agent, Version } = installation;
   const memory = sharedChannelMemory({ Channel: 'telegram', WorkspaceID, Installation: Version, Agent, Conversation: topic });
@@ -110,8 +144,12 @@ async function replyFor(installation: Installation, message: TelegramMessage, to
       Text: text, At: new Date(message.date * 1000), Reply: reply,
     });
     if (!response.ok) throw new Error(`Cowork could not process Telegram message (HTTP ${response.status}).`);
-    const result = await response.json() as { reply?: string };
+    const result = await response.json() as { reply?: string; approval?: ChannelApprovalCard };
     if (result.reply) await post(result.reply);
+    if (result.approval) {
+      await enableApprovalCallbacks(installation);
+      await post(toolApprovalCard(result.approval));
+    }
   });
 }
 
@@ -120,7 +158,7 @@ export const handleTelegramMessage: ChannelHandler = async (thread, message) => 
   const raw = telegramMessage(message.raw);
   if (!installation || !raw || message.author.isMe || !message.text.trim()) return;
   await replyFor(installation, raw, thread.id, message.text, Boolean(message.isMention || message.replyTo?.author.isMe),
-    (markdown) => thread.post({ markdown }));
+    (outbound) => thread.post(typeof outbound === 'string' ? { markdown: outbound } : outbound));
 };
 
 export const handleTelegramCommand: SlashCommandChannelHandler = async (event) => {
@@ -141,8 +179,30 @@ export const handleTelegramCommand: SlashCommandChannelHandler = async (event) =
       await adapter.postMessage(topic, `Connected to Cowork. Use /ask@${installation.Username} followed by your message, or reply to the bot.`);
     }
   } else if (event.command === '/ask' && text) {
-    await replyFor(installation, raw, topic, text, true, (markdown) => adapter.postMessage(topic, { markdown }));
+    await replyFor(installation, raw, topic, text, true, (outbound) =>
+      adapter.postMessage(topic, typeof outbound === 'string' ? { markdown: outbound } : outbound));
   }
+};
+
+export const handleTelegramAction: ActionChannelHandler = async (event, _defaultHandler, { mastra }) => {
+  const installation = delivery.getStore();
+  const action = readApprovalAction(event.actionId, event.value);
+  const message = (event.raw as { message?: TelegramMessage }).message;
+  if (!installation || !action || !mastra || !event.thread || !message?.chat ||
+      !['group', 'supergroup'].includes(message.chat.type) || event.user.isBot || event.user.isMe) return;
+  const actor = {
+    Channel: 'telegram' as const, WorkspaceID: installation.WorkspaceID, Agent: installation.Agent as import('./tools.ts').SlackAgentKey,
+    Installation: installation.Version, Conversation: String(message.chat.id), Topic: event.threadId,
+    SenderID: event.user.userId, Author: event.user.fullName || event.user.userName,
+    ...(installation.Agent.startsWith('agent:') && { AgentInstance: installation.Agent.slice('agent:'.length) }),
+  };
+  const result = await resolveChannelApproval(mastra, actor, action.id, action.decision, {
+    installationActive: async () => true,
+    claimed: () => event.adapter.editMessage(event.threadId, event.messageId, 'Tool decision recorded.'),
+  });
+  if (!result || 'error' in result) return;
+  if (result.turn?.Reply) await event.thread.post({ markdown: result.turn.Reply });
+  if (result.turn?.ApprovalCard) await event.thread.post(toolApprovalCard(result.turn.ApprovalCard));
 };
 
 export function createTelegramHandler(mastra: Mastra) {

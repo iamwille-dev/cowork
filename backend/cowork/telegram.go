@@ -103,7 +103,7 @@ func receiveTelegramMessage(w http.ResponseWriter, r *http.Request) {
 		Role: agent.Role, AgentName: agent.Name, WorkspaceID: space.ID, ThreadID: thread.ID, TimeZone: "UTC",
 		ChannelActor: &channelActor{
 			WorkspaceID: space.ID, Channel: "telegram", Agent: input.Agent, Installation: input.Version,
-			Conversation: input.ChatID, ThreadID: thread.ID, SenderID: input.SenderID, Author: input.Author,
+			Conversation: input.ChatID, Topic: input.Topic, ThreadID: thread.ID, SenderID: input.SenderID, Author: input.Author,
 		},
 		Messages: thread.Messages[max(0, len(thread.Messages)-24):],
 	}
@@ -132,12 +132,18 @@ func receiveTelegramMessage(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "Conversation not found.")
 		return
 	}
-	*messages = append(*messages, Message{Author: turn.AgentName, Text: result.Reply, At: time.Now(), Agent: true})
+	if result.Reply != "" {
+		*messages = append(*messages, Message{Author: turn.AgentName, Text: result.Reply, At: time.Now(), Agent: true})
+	}
 	if save(latest) != nil {
 		fail(w, 500, "Could not save Telegram reply.")
 		return
 	}
-	jsonReply(w, 200, map[string]string{"reply": result.Reply})
+	if result.ApprovalCard != nil {
+		jsonReply(w, 200, map[string]any{"reply": result.Reply, "approval": result.ApprovalCard})
+	} else {
+		jsonReply(w, 200, map[string]string{"reply": result.Reply})
+	}
 }
 
 func telegramThread(space *Workspace, id string) bool {
@@ -154,6 +160,7 @@ type telegramBot struct {
 	Username, Version, EncryptedToken, Destination string
 	WebhookURL, LinkCode, GroupTitle               string    `json:",omitempty"`
 	LinkUntil                                      time.Time `json:",omitempty"`
+	ApprovalCallbacks                              bool      `json:",omitempty"`
 }
 
 func telegramBotKey(workspace, agent string) string {

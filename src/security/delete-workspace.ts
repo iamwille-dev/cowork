@@ -51,10 +51,26 @@ export async function eraseWorkspace(options: Options) {
     // Refuse a legacy import source that could resurrect erased data on a fresh database.
     if (await exists(resolve(stateDir, 'state.json'))) throw new Error('Legacy state.json requires migration/removal before erasure');
     let threads: { id: string; resourceId: string }[] = [];
+    const workflowTables = new Map<string, string>();
     if (sqlite) {
+      for (const [name, column] of [
+        ['mastra_workflow_snapshot', 'run_id'],
+        ['mastra_workflow_run_entries', 'run_id'],
+        ['mastra_workflow_runs', 'run_id'],
+        ['mastra_workflow_run_owners', 'runId'],
+      ]) {
+        if (!(await sqlite.execute({ sql: "SELECT name FROM sqlite_master WHERE type='table' AND name=?", args: [name] })).rows.length) continue;
+        const table = identifier(name);
+        const key = identifier(column);
+        const unattributed = await sqlite.execute(`SELECT 1 FROM ${table} WHERE ${key} IS NULL
+          OR ${key} NOT LIKE 'cowork:%:%' OR length(${key}) != 92 OR substr(${key}, 56, 1) != ':'
+          OR substr(${key}, 8, 48) GLOB '*[^0-9a-f]*' LIMIT 1`);
+        if (unattributed.rows.length) throw new Error('Unattributed workflow runs require an ownership-reviewed erasure plan');
+        workflowTables.set(table, key);
+      }
       // These stores are unused by the current runtime. If that changes, require an
       // ownership-aware cleanup implementation rather than silently leaving content behind.
-      for (const name of ['mastra_ai_spans', 'mastra_workflow_snapshot', 'mastra_workflow_runs', 'mastra_observational_memory', 'mastra_background_tasks', 'mastra_harness_sessions']) {
+      for (const name of ['mastra_ai_spans', 'mastra_observational_memory', 'mastra_background_tasks', 'mastra_harness_sessions']) {
         if ((await sqlite.execute({sql:"SELECT name FROM sqlite_master WHERE type='table' AND name=?",args:[name]})).rows.length &&
             Number((await sqlite.execute(`SELECT count(*) AS n FROM "${name}"`)).rows[0].n)) {
           throw new Error('Additional content stores require an ownership-reviewed erasure plan');
@@ -97,6 +113,9 @@ export async function eraseWorkspace(options: Options) {
     await writeFile(tombstoneFile, JSON.stringify({ workspace, requestedAt: new Date().toISOString(), status: 'pending' }), { mode: 0o600 });
     if (sqlite) {
       await sqlite.execute('PRAGMA secure_delete=ON');
+      for (const [table, key] of workflowTables) {
+        await sqlite.execute({ sql: `DELETE FROM ${table} WHERE ${key} LIKE ?`, args: [`cowork:${workspace}:%`] });
+      }
       store = new LibSQLStore({ id: 'cowork-erasure', url: `file:${memoryFile}` });
       const memory = new Memory({ storage: store });
       for (const thread of threads) await memory.deleteThread(thread.id);

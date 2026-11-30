@@ -15,4 +15,5 @@ manifest.display_information = { name, description: `Chat with ${name}, your Cow
 manifest.features.bot_user.display_name = name;
 manifest.oauth_config.redirect_urls = [base + '/oauth/callback'];
 manifest.settings.event_subscriptions.request_url = `${origin.origin}/api/agents/${roleAgentId(role)}/channels/slack/webhook`;
+manifest.settings.interactivity.request_url = manifest.settings.event_subscriptions.request_url;
 console.log(JSON.stringify(manifest, null, 2));

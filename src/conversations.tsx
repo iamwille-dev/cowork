@@ -6,7 +6,7 @@ import { WorkspaceOverview } from './app/components/overview';
 import { Select } from './app/components/select';
 import { ChatBubbleLeftIcon, PaperClipIcon, MagnifyingGlassIcon, CheckCircleIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 
-export type Message = { Author: string; Text: string; At: string; SenderID?: string };
+export type Message = { Author: string; Text: string; At: string; SenderID?: string; Agent?: boolean; ApprovalIDs?: string[] };
 export type Thread = { ID: string; Title: string; Author: string; AgentID?: string; CreatedAt?: string; TelegramTopic?: string; Slack?: object; Messages?: Message[] };
 export const threadRoute = (id: string) => '/conversations/' + (id || 'workspace');
 type Artifact = { Name: string; URL: string };

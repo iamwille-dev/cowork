@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import type { ProcessInputArgs, ProcessOutputStreamArgs } from '@mastra/core/processors';
+import { MockLanguageModelV4 } from 'ai/test';
 
 test('Telegram webhooks reach the registered agent and use the correct bot installation', { timeout: 15_000 }, async (t) => {
   const state = await mkdtemp(join(tmpdir(), 'cowork-telegram-'));
@@ -20,6 +22,11 @@ test('Telegram webhooks reach the registered agent and use the correct bot insta
   const linkCalls: Record<string, unknown>[] = [];
   let installationLookups = 0;
   const turns: Promise<unknown>[] = [];
+  const cardId = 'c'.repeat(32);
+  const callbacks: string[] = [];
+  const decisions: string[] = [];
+  let pending: { RunID: string; ToolCallID: string; Tool: string } | undefined;
+  let respondFromChannel: typeof import('./tools.ts').respondFromChannel;
   t.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
     const url = new URL(input);
     if (url.pathname === '/internal/telegram/installation') {
@@ -35,7 +42,37 @@ test('Telegram webhooks reach the registered agent and use the correct bot insta
     if (url.pathname === '/internal/telegram/message') {
       const payload = JSON.parse(String(init?.body));
       bridgeCalls.push(payload);
+      if (payload.Text === 'Use the date tool') {
+        const result = await respondFromChannel((await import('../index.ts')).mastra, {
+          WorkspaceID: payload.WorkspaceID, Agent: payload.Agent, AgentInstance: 'social-media', Channel: 'telegram',
+          Installation: payload.Version, SenderID: payload.SenderID, Author: payload.Author,
+          Conversation: payload.ChatID, Topic: payload.Topic, ThreadID: 'workspace-topic',
+        }, [{ Author: payload.Author, Text: payload.Text }]);
+        return Response.json({ reply: result?.Reply, approval: result?.ApprovalCard });
+      }
       return Response.json({ reply: payload.Reply ? '**Cowork reply**' : '' });
+    }
+    if (url.pathname.startsWith('/internal/channel-tools/')) {
+      const actor = JSON.parse(String(init?.body));
+      assert.equal(actor.Installation, installs[0].Version);
+      assert.equal(actor.SenderID, '10');
+      assert.equal(actor.Conversation, String(chat.id));
+      if (url.pathname.endsWith('/context')) return Response.json({ Role: 'Social Media' });
+      if (url.pathname.endsWith('/request')) {
+        pending = actor.Data;
+        assert.equal(pending?.Tool, 'getCurrentDate');
+        return Response.json({ ID: cardId });
+      }
+      if (url.pathname.endsWith('/claim')) {
+        assert.ok(pending);
+        assert.equal(actor.Data.ID, cardId);
+        decisions.push(actor.Data.Decision);
+        return Response.json({ Resume: pending, Conversation: String(chat.id), ThreadID: 'workspace-topic', TimeZone: 'UTC' });
+      }
+      if (url.pathname.endsWith('/finish')) {
+        assert.equal(actor.Data.Reply, 'The approved date tool finished.');
+        return Response.json({ ok: true });
+      }
     }
     if (url.hostname === 'api.telegram.org') {
       const [, bot, method] = url.pathname.split('/');
@@ -46,6 +83,8 @@ test('Telegram webhooks reach the registered agent and use the correct bot insta
         return Response.json({ ok: true, result: { id: 50 + installs.indexOf(install), is_bot: true, first_name: 'Cowork', username: install.Username } });
       }
       const body = JSON.parse(String(init?.body));
+      if (method === 'answerCallbackQuery' || method === 'editMessageText') return Response.json({ ok: true, result: true });
+      callbacks.push(...(body.reply_markup?.inline_keyboard ?? []).flat().map(({ callback_data }: { callback_data: string }) => callback_data));
       botAPICalls.push({ token, method, target: String(body.chat_id), text: body.rich_message?.markdown ?? body.text });
       assert.ok(method === 'sendRichMessage' || method === 'sendMessage');
       return Response.json({ ok: true, result: { chat, message_id: 500, date: 1_700_000_000, text: 'Cowork reply' } });
@@ -101,4 +140,48 @@ test('Telegram webhooks reach the registered agent and use the correct bot insta
     ['a-token', '-100123', 'sendRichMessage'],
     ['b-token', '-100123', 'sendRichMessage'],
   ]);
+
+  ({ respondFromChannel } = await import('./tools.ts'));
+  const { agentRequestClassifier } = await import('../classifiers/agent-request.ts');
+  const { languageDetector } = await import('../guardrails/language.ts');
+  const { promptInjection } = await import('../guardrails/prompt-injection.ts');
+  const { systemPromptScrubber } = await import('../guardrails/system-prompt.ts');
+  const { moderation } = await import('../processors/moderation.ts');
+  t.mock.method(agentRequestClassifier, 'decide', async () => ({ answers: { role: { type: 'choice', choice: 'shared' } } }));
+  const input = async ({ messages }: ProcessInputArgs) => messages;
+  t.mock.method(languageDetector, 'processInput', input);
+  t.mock.method(promptInjection, 'processInput', input);
+  t.mock.method(moderation, 'processInput', input);
+  const output = async ({ part }: ProcessOutputStreamArgs) => part;
+  t.mock.method(moderation, 'processOutputStream', output);
+  t.mock.method(systemPromptScrubber, 'processOutputStream', output);
+  registered.model = new MockLanguageModelV4({ doGenerate: async ({ prompt }) => {
+    const finished = prompt.some(({ role }) => role === 'tool');
+    const usage = {
+      inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+      outputTokens: { total: 1, text: 1, reasoning: undefined },
+    };
+    return {
+      content: finished ? [{ type: 'text', text: 'The approved date tool finished.' }] :
+        [{ type: 'tool-call', toolCallId: 'date-call', toolName: 'getCurrentDate', input: '{}' }],
+      finishReason: { unified: finished ? 'stop' : 'tool-calls', raw: undefined }, usage, warnings: [],
+    };
+  } });
+  assert.equal((await send(installs[0], '/ask@a_cowork_bot Use the date tool', 6)).status, 200);
+  await Promise.all(turns);
+  assert.equal(callbacks.length, 3);
+  assert.ok(callbacks.every((data) => Buffer.byteLength(data) <= 64));
+  const secret = createHmac('sha256', 'test-telegram-bridge').update('cowork-telegram-webhook\0' + installs[0].Version).digest('hex');
+  const response = await handler(new Request(`https://cowork.example/api/agents/social-media/channels/telegram/webhook?installation=${installs[0].Version}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-telegram-bot-api-secret-token': secret },
+    body: JSON.stringify({ update_id: 7, callback_query: {
+      id: 'decision', from: { id: 10, is_bot: false, first_name: 'Participant' }, chat_instance: 'test',
+      message: { chat, message_id: 500, date: 1_700_000_000, text: 'Approve getCurrentDate' }, data: callbacks[0],
+    } }),
+  }));
+  assert.equal(response.status, 200);
+  await Promise.all(turns);
+  assert.deepEqual(decisions, ['once']);
+  assert.ok(botAPICalls.some(({ text }) => text?.includes('The approved date tool finished.')));
 });

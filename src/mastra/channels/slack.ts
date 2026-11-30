@@ -8,8 +8,9 @@ import { verifySlackRequest } from '@chat-adapter/slack/webhook';
 import { MemoryStateAdapter } from '@chat-adapter/state-memory';
 import { createClient } from '@libsql/client';
 import type { Mastra } from '@mastra/core';
-import type { ChannelConfig, ChannelHandler } from '@mastra/core/channels';
-import { channelAgentInstance, respondFromChannel, saveSlackMessage, type ChannelActor, type ChannelMessage, type SlackAgentKey } from './tools.ts';
+import type { ActionChannelHandler, ChannelConfig, ChannelHandler } from '@mastra/core/channels';
+import { channelAgentInstance, recordSlackApprovalPrompt, resolveChannelApproval, respondFromChannel, saveSlackMessage, type ChannelActor, type ChannelMessage, type SlackAgentKey } from './tools.ts';
+import { readApprovalAction, toolApprovalCard, type ChannelApprovalCard } from './tool-approvals.ts';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
@@ -20,7 +21,7 @@ import { guardrailReply } from '../guardrails/feedback.ts';
 import { conversationContext } from '../guardrails/input.ts';
 import { inChannelThread, participantMessage, sharedChannelMemory } from '../memory/multi-user-thread.ts';
 import { channelReplyGuidance, normalizeChannelReply } from './format.ts';
-import { CoworkTelegramAdapter, handleTelegramCommand, handleTelegramMessage, telegramInstallationId } from './telegram.ts';
+import { CoworkTelegramAdapter, handleTelegramAction, handleTelegramCommand, handleTelegramMessage, telegramInstallationId } from './telegram.ts';
 
 const settingsPath = '/settings?section=channels';
 const callbackSuffix = '/oauth/callback';
@@ -133,6 +134,7 @@ function initialize() {
       UNIQUE (workspace, agent)
     )`,
     'CREATE TABLE IF NOT EXISTS cowork_slack_presence (app_id TEXT PRIMARY KEY)',
+    'CREATE TABLE IF NOT EXISTS cowork_slack_interactivity (app_id TEXT PRIMARY KEY)',
     'CREATE TABLE IF NOT EXISTS cowork_slack_migrations (version INTEGER PRIMARY KEY)',
     `INSERT OR IGNORE INTO cowork_slack_agent_installations
       SELECT '', workspace, team_id, team_name, bot_user, bot_token, role, installation_id, installed_at
@@ -149,6 +151,7 @@ function initialize() {
 
 type SlackApp = Omit<NonNullable<ReturnType<typeof configuration>>, 'agent'> & {
   agent: SlackAgentKey;
+  id?: string;
   workspace?: string;
   team?: string;
 };
@@ -223,6 +226,11 @@ export function workspaceChannelConfig(role: Role): ChannelConfig {
       Installation: event.installationId, Agent: event.settings.agent, Conversation: thread.id });
     await inChannelThread(memory.thread, () => handleSlackMessage(mastra, workspaceRole, slack, thread, message));
   };
+  const handleAction: ActionChannelHandler = async (action, defaultHandler, context) => {
+    const event = delivery.getStore();
+    if (!event) return handleTelegramAction(action, defaultHandler, context);
+    if (slack && context.mastra) await handleSlackApproval(context.mastra, slack, action, event);
+  };
   return {
     adapters: { ...(slack && { slack }), telegram: new CoworkTelegramAdapter() },
     state: new ChannelState(),
@@ -230,7 +238,7 @@ export function workspaceChannelConfig(role: Role): ChannelConfig {
     tools: false,
     handlers: {
       onDirectMessage: handle, onMention: handle, onSubscribedMessage: handle,
-      onMessage: handleTelegramMessage, onSlashCommand: handleTelegramCommand, onAction: false,
+      onMessage: handleTelegramMessage, onSlashCommand: handleTelegramCommand, onAction: handleAction,
     },
   };
 }
@@ -386,6 +394,7 @@ type ConfigurationTokens = { access: string; refresh: string; expires: number };
 type ManagedApp = SlackApp & { id: string; workspace: string; team: string; verified: boolean };
 const managedChanges = new Set<string>();
 const presenceRetryAt = new Map<string, number>();
+const interactivityChecks = new Map<string, Promise<void>>();
 
 function managedPath(id: string) {
   return '/integrations/slack/managed/' + id;
@@ -414,6 +423,7 @@ function agentManifest(name: string, origin: string, id: string) {
         request_url: origin + managedPath(id) + '/events',
         bot_events: ['app_mention', 'message.channels', 'message.groups', 'message.im', 'message.mpim', 'app_uninstalled'],
       },
+      interactivity: { is_enabled: true, request_url: origin + managedPath(id) + '/events' },
       socket_mode_enabled: false, org_deploy_enabled: false, token_rotation_enabled: false,
     },
   });
@@ -533,6 +543,36 @@ async function enableManagedSlackPresence({ workspace, team, appId }: SlackApp) 
   } finally {
     managedChanges.delete(workspace);
   }
+}
+
+async function enableManagedSlackInteractivity({ workspace, team, appId, id }: SlackApp) {
+  if (!workspace || !team || !id || !workerSettings) return;
+  const previous = interactivityChecks.get(appId);
+  if (previous) return previous.catch(() => undefined);
+  const attempt = (async () => {
+    const { rows } = await slackDatabase().execute({
+      sql: 'SELECT 1 FROM cowork_slack_interactivity WHERE app_id = ?', args: [appId],
+    });
+    if (rows.length) return;
+    const config = await configurationToken(workspace, '');
+    if (config.team !== team) throw new Error('Slack configuration belongs to another team.');
+    const exported = await slackApi<{ manifest?: { settings?: { interactivity?: { is_enabled?: boolean; request_url?: string } } } }>(
+      'apps.manifest.export', { app_id: appId }, config.token,
+    );
+    if (!exported.ok || !exported.manifest) throw new Error('Slack app configuration unavailable.');
+    const current = exported.manifest.settings?.interactivity;
+    const request_url = workerSettings.origin + managedPath(id) + '/events';
+    if (!current?.is_enabled || current.request_url !== request_url) {
+      (exported.manifest.settings ??= {}).interactivity = { ...current, is_enabled: true, request_url };
+      const updated = await slackApi('apps.manifest.update', { app_id: appId, manifest: JSON.stringify(exported.manifest) }, config.token);
+      if (!updated.ok) throw new Error('Could not enable Slack approvals.');
+    }
+    await slackDatabase().execute({ sql: 'INSERT OR IGNORE INTO cowork_slack_interactivity VALUES (?)', args: [appId] });
+  })();
+  interactivityChecks.set(appId, attempt);
+  try { await attempt; }
+  catch { console.warn('Cowork could not enable Slack approval buttons for this app.'); }
+  finally { interactivityChecks.delete(appId); }
 }
 
 function registerManagedSlack(app: Hono, mastra: Mastra, liveModel: boolean, origin?: string) {
@@ -686,11 +726,13 @@ async function receiveSlackEvent(c: Context, settings: SlackApp, mastra: Mastra,
   }
   let payload: {
     type?: string; challenge?: string; team_id?: string; api_app_id?: string;
+    team?: { id?: string };
     event_time?: number; is_ext_shared_channel?: boolean;
     event?: { type?: string; channel_type?: string; channel?: string; ts?: string };
   } | null;
   try {
-    payload = JSON.parse(body);
+    const interactive = c.req.header('content-type')?.startsWith('application/x-www-form-urlencoded');
+    payload = JSON.parse(interactive ? new URLSearchParams(body).get('payload') ?? 'null' : body);
   } catch {
     return c.json({ error: 'Invalid Slack JSON.' }, 400);
   }
@@ -707,7 +749,9 @@ async function receiveSlackEvent(c: Context, settings: SlackApp, mastra: Mastra,
     logWebhook('slack.verification.replied');
     return c.text(payload.challenge);
   }
-  if (payload.type !== 'event_callback') return c.json({ ok: true });
+  const action = payload.type === 'block_actions';
+  if (payload.type !== 'event_callback' && !action) return c.json({ ok: true });
+  const team = payload.team_id ?? payload.team?.id;
   const mention = payload.event?.type === 'app_mention';
   const audit = {
     messageId: payload.event?.ts,
@@ -717,12 +761,12 @@ async function receiveSlackEvent(c: Context, settings: SlackApp, mastra: Mastra,
     if (mention) logWebhook('slack.mention.ignored', { ...audit, reason });
     return c.json({ ok: true });
   };
-  if (payload.api_app_id !== settings.appId || !payload.team_id || (settings.team && payload.team_id !== settings.team)) {
+  if (payload.api_app_id !== settings.appId || !team || (settings.team && team !== settings.team)) {
     return ignore('app_or_team_mismatch');
   }
   await markVerified();
   const uninstall = payload.event?.type === 'app_uninstalled';
-  if (agentId && !mention && !uninstall &&
+  if (agentId && !mention && !uninstall && !action &&
       (payload.event?.type !== 'message' || !['im', 'channel', 'group', 'mpim'].includes(payload.event.channel_type ?? ''))) {
     return c.json({ ok: true });
   }
@@ -730,7 +774,7 @@ async function receiveSlackEvent(c: Context, settings: SlackApp, mastra: Mastra,
   if (mention) logWebhook('slack.mention.delivered', audit);
   await initialize();
   const { rows: [row] } = await slackDatabase().execute({
-    sql: 'SELECT * FROM cowork_slack_agent_installations WHERE team_id = ? AND agent = ?', args: [payload.team_id, agentId],
+    sql: 'SELECT * FROM cowork_slack_agent_installations WHERE team_id = ? AND agent = ?', args: [team, agentId],
   });
   if (!row || (settings.workspace && row.workspace !== settings.workspace)) return ignore('installation_missing');
   const id = String(row.installation_id);
@@ -748,7 +792,7 @@ async function receiveSlackEvent(c: Context, settings: SlackApp, mastra: Mastra,
   if (!channels) return ignore('agent_unavailable');
   const request = new Request(c.req.url, { method: 'POST', headers: c.req.raw.headers, body });
   const result = await delivery.run({
-    request, settings, installationId: id, workspace: String(row.workspace), team: payload.team_id,
+    request, settings, installationId: id, workspace: String(row.workspace), team,
     botUser: String(row.bot_user), token: decrypt(String(row.bot_token), id), mention,
   }, () => channels.handleWebhookEvent('slack', request, { waitUntil: (task) => {
     void task.catch(() => {
@@ -758,6 +802,82 @@ async function receiveSlackEvent(c: Context, settings: SlackApp, mastra: Mastra,
   } }));
   if (!result.ok && mention) logWebhook('slack.mention.dispatch_rejected', { ...audit, status: result.status });
   return result;
+}
+
+async function activeSlackDelivery(event: SlackDelivery) {
+  const { rows } = await slackDatabase().execute({
+    sql: 'SELECT 1 FROM cowork_slack_agent_installations WHERE installation_id = ? AND workspace = ? AND team_id = ? AND agent = ?',
+    args: [event.installationId, event.workspace, event.team, event.settings.agent],
+  });
+  return rows.length > 0;
+}
+
+async function slackWorkspaceUser(team: string, token: string, userId: string) {
+  const response = await fetch('https://slack.com/api/users.info?' + new URLSearchParams({ user: userId }), {
+    headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(5000),
+  }).catch(() => undefined);
+  const identity = await response?.json().catch(() => undefined) as {
+    ok?: boolean; user?: {
+      id?: string; team_id?: string; team?: string; tz?: string; is_stranger?: boolean; is_external?: boolean;
+      suspended?: boolean; is_bot?: boolean; is_restricted?: boolean; is_ultra_restricted?: boolean; deleted?: boolean;
+      is_email_confirmed?: boolean; profile?: { email?: string };
+    };
+  } | undefined;
+  const user = identity?.user;
+  if (identity?.ok && user?.id === userId && (user.team_id ?? user.team) === team &&
+      !user.is_stranger && !user.is_external && !user.suspended && !user.is_bot &&
+      !user.is_restricted && !user.is_ultra_restricted && !user.deleted) return user;
+}
+
+async function postSlackApproval(adapter: SlackAdapter, actor: ChannelActor, card: ChannelApprovalCard, settings: SlackApp) {
+  await enableManagedSlackInteractivity(settings);
+  const prompt = await adapter.postEphemeral(actor.Conversation, actor.SenderID, toolApprovalCard(card, true));
+  await recordSlackApprovalPrompt(actor, card.ID, prompt.id);
+}
+
+async function handleSlackApproval(mastra: Mastra, adapter: SlackAdapter, action: Parameters<ActionChannelHandler>[0], event: SlackDelivery) {
+  const decision = readApprovalAction(action.actionId, action.value);
+  if (!decision || !action.threadId || action.user.isBot || action.user.isMe) return;
+  const { channel } = adapter.decodeThreadId(action.threadId);
+  if (!channel) return;
+  const raw = action.raw as { message?: { ts?: string; thread_ts?: string }; container?: { message_ts?: string; thread_ts?: string } };
+  const root = raw.message?.thread_ts ?? raw.container?.thread_ts ?? '';
+  const promptId = raw.message?.ts ?? raw.container?.message_ts;
+  const conversation = adapter.encodeThreadId({ channel, threadTs: root });
+  const actor: ChannelActor = {
+    Channel: 'slack', WorkspaceID: event.workspace, Agent: event.settings.agent,
+    Installation: event.installationId, Conversation: conversation, SenderID: action.user.userId,
+    Author: action.user.fullName || action.user.userName,
+    ...(event.settings.agent.startsWith('agent:') && { AgentInstance: event.settings.agent.slice('agent:'.length) }),
+  };
+  const user = await slackWorkspaceUser(event.team, event.token, actor.SenderID);
+  if (!user) return;
+  if (channel.startsWith('D') && user.is_email_confirmed && typeof user.profile?.email === 'string') {
+    actor.VerifiedSlackEmail = user.profile.email;
+  }
+  if (event.settings.agent) {
+    const instance = await channelAgentInstance(actor);
+    if (instance === undefined) return;
+    actor.AgentInstance = instance;
+  }
+  const active = () => activeSlackDelivery(event);
+  const result = await resolveChannelApproval(mastra, actor, decision.id, decision.decision, {
+    installationActive: active, promptId,
+    claimed: (original) => adapter.editMessage(original, action.messageId, 'Tool decision recorded.'),
+  });
+  if (!result || !await active()) return;
+  if ('error' in result) {
+    await adapter.postEphemeral(conversation, actor.SenderID, result.error);
+    return;
+  }
+  const { requester, turn } = result;
+  if (turn?.Reply) {
+    const posted = await adapter.postMessage(requester.Conversation, slackReply(turn.Reply));
+    if (requester.ThreadID) await saveSlackMessage(requester, {
+      ID: posted.id, Text: turn.Reply.slice(0, 12000), At: new Date().toISOString(), Reply: true,
+    });
+  }
+  if (turn?.ApprovalCard) await postSlackApproval(adapter, requester, turn.ApprovalCard, event.settings);
 }
 
 async function handleSlackMessage(
@@ -775,13 +895,7 @@ async function handleSlackMessage(
   const log = (name: string, fields: object) => {
     console.info(JSON.stringify({ timestamp: new Date().toISOString(), event: name, agent: agentId || 'cowork', teamId: team, ...fields }));
   };
-  const installationActive = async () => {
-    const { rows } = await slackDatabase().execute({
-      sql: 'SELECT 1 FROM cowork_slack_agent_installations WHERE installation_id = ? AND workspace = ? AND team_id = ? AND agent = ?',
-      args: [id, workspace, team, agentId],
-    });
-    return rows.length > 0;
-  };
+  const installationActive = () => activeSlackDelivery(event);
   if (!await installationActive()) return;
   if (mention || message.isMention) log('slack.mention.received', source);
   const actor: ChannelActor = {
@@ -795,30 +909,18 @@ async function handleSlackMessage(
   if (agentId.startsWith('agent:')) actor.AgentInstance = agentId.slice('agent:'.length);
   const feedback = passive ? undefined : slackFeedback(channel, threadTs, actor.SenderID, token);
   feedback?.show('is thinking…');
-  if (feedback) void enableManagedSlackPresence(settings);
   let name = settings.name;
   try {
-    const [agentInstance, userResponse] = await Promise.all([
+    const [agentInstance, user] = await Promise.all([
       agentId ? channelAgentInstance(actor) : undefined,
-      fetch('https://slack.com/api/users.info?' + new URLSearchParams({ user: actor.SenderID }), {
-        headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(5000),
-      }).catch(() => undefined),
+      slackWorkspaceUser(team, token, actor.SenderID),
     ]);
     if (agentId) {
       if (agentInstance === undefined) return;
       actor.AgentInstance = agentInstance;
     }
     // Slack Connect and external guests cannot use the linked workspace's tools.
-    const identity = await userResponse?.json().catch(() => undefined) as {
-      ok?: boolean; user?: {
-        id?: string; team_id?: string; team?: string; tz?: string; is_stranger?: boolean; is_external?: boolean;
-        suspended?: boolean; is_bot?: boolean; is_restricted?: boolean; is_ultra_restricted?: boolean; deleted?: boolean;
-        is_email_confirmed?: boolean; profile?: { email?: string };
-      };
-    } | undefined;
-    const user = identity?.user;
-    if (!identity?.ok || !user || (user.team_id ?? user.team) !== team || user.is_stranger ||
-        user.is_external || user.suspended || user.is_bot || user.is_restricted || user.is_ultra_restricted || user.deleted) {
+    if (!user) {
       if ((!agentId || message.isMention || mention || thread.isDM) && await installationActive() &&
           (!agentId || await channelAgentInstance(actor) === actor.AgentInstance)) {
         const messages = await slackMessages(thread, message);
@@ -860,7 +962,7 @@ async function handleSlackMessage(
     }
     if (mirrored?.Duplicate || passive) return;
     if (!thread.isDM) await thread.subscribe();
-    const reply = await respondFromChannel(mastra, actor, () => slackMessages(thread, message, mirrored?.Messages), {
+    const turn = await respondFromChannel(mastra, actor, () => slackMessages(thread, message, mirrored?.Messages), {
       installationActive,
       timeZone: slackTimeZone(user.tz),
       progress: (status, displayName) => {
@@ -869,8 +971,9 @@ async function handleSlackMessage(
       },
     }).catch(() => {
       log('slack.reply.failed', source);
-      return 'I couldn’t finish this reply.';
+      return { Reply: 'I couldn’t finish this reply.', ApprovalCard: undefined };
     });
+    const reply = turn?.Reply;
     if (reply && await installationActive() && (!agentId || await channelAgentInstance(actor) === actor.AgentInstance)) {
       const outbound = slackReply(reply);
       let replyId: string | undefined;
@@ -893,8 +996,12 @@ async function handleSlackMessage(
         await saveSlackMessage(actor, { ID: replyId, Text: reply.slice(0, 12000), At: new Date().toISOString(), Reply: true });
       }
     }
+    if (turn?.ApprovalCard && await installationActive() && (!agentId || await channelAgentInstance(actor) === actor.AgentInstance)) {
+      await postSlackApproval(adapter, actor, turn.ApprovalCard, settings);
+    }
   } finally {
     await feedback?.close();
+    if (feedback) void enableManagedSlackPresence(settings);
   }
 }
 

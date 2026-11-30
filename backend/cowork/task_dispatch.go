@@ -228,11 +228,13 @@ func startTaskRun(d *database, space *Workspace, task *Task, agent workspaceAgen
 		WorkspaceID: space.ID, ThreadID: run.ThreadID,
 	}
 	if run.GmailConnectionID != "" {
+		request.ToolGrants = space.ToolGrants[run.PrivateMemberID]
 		configureGmailDigest(d, space, agent, &request)
 	} else if run.MemoryMemberID != "" && !hasActiveGuestGrant(d, space.ID, run.ThreadID) {
 		request.AgentMemory = space.memoryFor(run.MemoryMemberID, agent.ID).Items
 		if _, member := driveMember(d, space.ID, run.MemoryMemberID); member &&
 			!telegramThread(space, run.ThreadID) && !slackLinked(space, run.ThreadID) {
+			request.ToolGrants = space.ToolGrants[run.MemoryMemberID]
 			request.DriveGrant = newDriveGrant(space, run.MemoryMemberID, run.ThreadID, agent.ID, &run)
 		}
 	}
@@ -308,6 +310,7 @@ func storeTaskResult(request workerRequest, result workerResponse, runErr error,
 		}
 		task.ScheduledStarted, task.WorkflowStarted = nil, nil
 		task.Status = "Ready for review"
+		task.Review = nil
 		task.Result, task.Error, task.Steps, task.Artifacts = result.Reply, result.Error, result.Steps, result.Artifacts
 		switch {
 		case errors.Is(runErr, syscall.ECONNREFUSED):

@@ -14,6 +14,7 @@ import (
 
 type channelActor struct {
 	WorkspaceID, Channel, Agent, Installation, Conversation, ThreadID, SenderID, Author string
+	Topic                                                                               string  `json:",omitempty"`
 	AgentInstance                                                                       *string `json:",omitempty"`
 	VerifiedSlackEmail                                                                  string  `json:",omitempty"`
 }
@@ -144,6 +145,8 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case "/internal/channel-tools/approval/request", "/internal/channel-tools/approval/prompt", "/internal/channel-tools/approval/claim", "/internal/channel-tools/approval/finish":
+		channelApprovalAPI(w, r, d, space, input.channelActor, activeAgent.ID, role, input.Data)
 	case "/internal/channel-tools/available":
 		jsonReply(w, http.StatusOK, map[string]string{"agentID": activeAgent.ID})
 	case "/internal/channel-tools/slack-message":
@@ -212,6 +215,7 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 			workerRequest
 			PrivateMemory *agentMemory `json:",omitempty"`
 		}{workerRequest: context}
+		result.ToolGrants = space.ToolGrants[channelApprovalSubject(d, space, input.channelActor)]
 		if member, verified := slackDMMember(d, space, input.channelActor); verified {
 			memory := space.memoryFor(member.ID, activeAgent.ID)
 			result.PrivateMemory = &memory

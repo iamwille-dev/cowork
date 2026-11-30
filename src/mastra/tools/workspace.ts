@@ -5,7 +5,11 @@ import { taskPreviewUrl } from '../task-preview.ts';
 
 type RecordResult = { id: string; status?: string; due?: string; error?: string; previewUrl?: string };
 export type WorkspaceWrite = (route: 'task' | 'task/schedule' | 'task/schedule/update' | 'task/update' | 'reminder', data: Record<string, unknown>) => Promise<RecordResult>;
-type TaskMatch = { ID: string; Title: string; Status: string; Author: string; PreviewURL?: string };
+const taskMatch = z.object({
+  ID: z.string(), Title: z.string(), Status: z.string(), Author: z.string(), PreviewURL: z.string().optional(),
+  Review: z.object({ Decision: z.enum(['approve', 'changes']), By: z.string(), Feedback: z.string(), At: z.string() }).optional(),
+});
+type TaskMatch = z.infer<typeof taskMatch>;
 export type WorkspaceFindTasks = (query: string) => Promise<{ tasks?: TaskMatch[]; more?: boolean; error?: string }>;
 
 const outcome = z.object({
@@ -29,10 +33,10 @@ export const gmailDigestScheduleUnavailable = 'For a scheduled email digest, exp
 
 export const findTasks = createTool({
   id: 'findTasks',
-  description: 'Find tasks in the current workspace by title or exact ID. Results include the status and any sandbox preview URL. Use this to identify one task before updating it. Pass an empty query to list recent tasks.',
+  description: 'Find tasks in the current workspace by title or exact ID. Results include status, review feedback, and any sandbox preview URL. Use this to identify one task before updating it. Pass an empty query to list recent tasks.',
   inputSchema: z.object({ query: z.string().trim().max(120) }),
   outputSchema: z.object({
-    tasks: z.array(z.object({ ID: z.string(), Title: z.string(), Status: z.string(), Author: z.string(), PreviewURL: z.string().optional() })).optional(),
+    tasks: z.array(taskMatch).optional(),
     more: z.boolean().optional(),
     error: z.string().optional(),
   }),
@@ -60,6 +64,9 @@ export const updateTask = createTool({
   }),
   outputSchema: outcome,
   execute: async (input, context) => {
+    if (input.expectedStatus === 'Ready for review' && input.status && input.status !== 'Ready for review') {
+      return { error: 'A person must review this task using its approval controls in Cowork.' };
+    }
     const write = context?.requestContext?.get('workspaceWrite');
     if (typeof write !== 'function') return boardUnavailable;
     return (write as WorkspaceWrite)('task/update', {

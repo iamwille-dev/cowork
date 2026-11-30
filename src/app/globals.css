@@ -276,16 +276,30 @@ main[data-view="chat"] .workspace-header {
 main[data-view="chat"] .workspace-header h1 { font-size: 1.1rem; }
 main[data-view="chat"] #chat-members-count:not([hidden]) { display: block; }
 #chat { width: 100%; max-width: none; }
+#conversation-root {
+  --cowork-chat-accent: var(--accent);
+  --cowork-chat-muted: var(--muted);
+}
+#conversation-root [data-copilotkit] {
+  --accent: var(--cowork-chat-accent);
+  --muted: var(--cowork-chat-muted);
+  --foreground: var(--ink);
+  --background: var(--surface);
+  --ring: var(--focus);
+  font: inherit;
+}
 .conversation-shell { @apply grid min-h-0 flex-1; grid-template-rows: minmax(0, 1fr) auto; }
+.chat-scroll { @apply relative flex min-h-0; }
 .conversation-viewport { @apply flex flex-col overflow-y-auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; }
 .chat-transcript, .chat-dock {
   width: 100%; max-width: calc(var(--chat-width) + var(--chat-gutter) * 2); margin-inline: auto;
 }
-.chat-transcript { padding: 26px var(--chat-gutter) 18px; }
+.chat-transcript { padding: 26px max(0px, calc(var(--chat-gutter) - 16px)) 18px; }
 .chat-transcript:empty { display: none; }
 .chat-empty { @apply mx-auto my-auto w-full px-6 py-8 text-center; max-width: var(--chat-width); }
 .chat-empty h2 { margin: 15px 0 8px; font-size: 1.85rem; line-height: 1.14; }
 .chat-suggestions { @apply mt-5 flex flex-wrap justify-center gap-2; }
+.chat-suggestions svg { display: inline-block; width: 1rem; height: 1rem; }
 .chat-suggestions button, .chat-latest {
   @apply rounded-lg border px-3 py-2 text-sm font-semibold;
   background: var(--surface); color: var(--accent-text); border-color: var(--line);
@@ -336,8 +350,7 @@ main[data-view="chat"] #chat-members-count:not([hidden]) { display: block; }
 .chat-activity i:nth-child(3) { animation-delay: .3s; }
 @keyframes chat-pulse { from { opacity: .4; } to { opacity: 1; } }
 .chat-dock { @apply relative; padding: 0 var(--chat-gutter) max(16px, env(safe-area-inset-bottom)); }
-.chat-latest { @apply absolute z-10 whitespace-nowrap rounded-full; top: -42px; left: 50%; transform: translateX(-50%); }
-.chat-latest:disabled { visibility: hidden; }
+.chat-latest { @apply pointer-events-auto whitespace-nowrap rounded-full; }
 .chat-composer {
   @apply flex items-end gap-2 rounded-2xl border p-2 pl-3;
   background: var(--surface); border-color: var(--line-strong); box-shadow: var(--shadow);
@@ -665,11 +678,21 @@ main[data-view="chat-list"] #chat { max-width: 1200px; }
   .inbox-thread-meta { display: flex; align-items: center; flex-wrap: wrap; margin-left: 46px; }
 }
 
-.chat-task-reviews { width: 100%; max-width: calc(var(--chat-width) + var(--chat-gutter) * 2); margin-inline: auto; padding: 0 var(--chat-gutter) 20px; display: grid; gap: 10px; }
+.chat-task-reviews { width: 100%; max-width: calc(var(--chat-width) + var(--chat-gutter) * 2); margin-inline: auto; padding: 0 max(0px, calc(var(--chat-gutter) - 16px)) 20px; display: grid; gap: 10px; }
 .chat-task-review { overflow: hidden; }
 .chat-task-review summary { padding: 14px 16px; cursor: pointer; overflow-wrap: anywhere; }
 .chat-task-review summary .status { margin-inline-start: .75em; }
 .chat-task-review-body { display: grid; min-width: 0; gap: 12px; padding: 0 16px 14px; }
+.chat-approval { display: grid; gap: 8px; margin-top: 12px; padding: 14px; overflow-wrap: anywhere; }
+.chat-approval-heading, .chat-approval-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chat-approval-heading { justify-content: space-between; gap: 4px 12px; }
+.chat-approval-heading h3 { font-size: .9375rem; font-weight: 650; }
+.chat-approval-target { color: var(--muted); font-size: .875rem; }
+.chat-approval-draft { max-height: 14rem; overflow-y: auto; overscroll-behavior: contain; white-space: pre-wrap; }
+.chat-approval pre.chat-approval-draft { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.chat-approval-draft:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.chat-approval a { color: var(--accent-text); text-decoration: underline; }
+.chat-task-decision { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
 .task-review-image { display: block; width: fit-content; max-width: 100%; }
 .task-review-image img { display: block; max-width: 100%; max-height: 340px; object-fit: contain; border: 1px solid var(--line); border-radius: 8px; }
 .task-review-preview { width: 100%; height: min(55vh, 480px); background: white; border: 1px solid var(--line); border-radius: 8px; }

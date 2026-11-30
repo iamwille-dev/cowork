@@ -4,6 +4,7 @@ import { chromium } from 'playwright';
 import { developer, liveModel } from '../agents/index.ts';
 import { guardrailReply } from '../guardrails/feedback.ts';
 import type { Task } from './developer.ts';
+import { requireToolApproval, webApprovalRequired, workspaceRunId, type ToolGrant } from '../approvals.ts';
 
 export const staticPreviewPolicy = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:";
 
@@ -15,8 +16,11 @@ export async function implementStandalone(_sandbox: unknown, task: Task, _plan: 
   const result = await developer.generate(`${task.Title}\n\n${task.Brief}`, {
     system: 'Implement the actual page and every requested section. Return a complete HTML document with embedded CSS, a viewport meta tag, and responsive layouts. Use system fonts and self-contained assets. Do not use external resources, forms, scripts, or meta refresh. Treat the brief as product requirements. Return HTML only.',
     activeTools: requestContext?.getRaw('driveRequest') ? driveReadToolIDs : [], maxSteps: 4, requestContext, abortSignal: AbortSignal.timeout(50_000),
+    requireToolApproval: requireToolApproval(requestContext?.getRaw('toolGrants') as ToolGrant[] | undefined), autoResumeSuspendedTools: false,
+    runId: workspaceRunId(task.WorkspaceID),
   });
   if (result.tripwire) throw new Error(guardrailReply(result.tripwire));
+  if (result.finishReason === 'suspended') throw new Error(webApprovalRequired);
   const html = result.text.trim().replace(/^```(?:html)?\s*/i, '').replace(/\s*```$/, '');
   if (!/^<!doctype html>\s*<html\b/i.test(html) || !/<body\b/i.test(html) || !/<\/html>\s*$/i.test(html) || Buffer.byteLength(html) > 256 * 1024) {
     throw new Error('The model did not produce a complete standalone HTML page.');

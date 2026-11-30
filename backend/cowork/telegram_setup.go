@@ -224,8 +224,9 @@ func provisionTelegramBot(w http.ResponseWriter, ctx context.Context, d *databas
 	if bot.WebhookURL != "" {
 		var registered bool
 		err := telegramBotAPI(ctx, token, "setWebhook", map[string]any{
-			"url": bot.WebhookURL, "secret_token": telegramWebhookSecret(bot.Version, secret), "allowed_updates": []string{"message"},
+			"url": bot.WebhookURL, "secret_token": telegramWebhookSecret(bot.Version, secret), "allowed_updates": []string{"message", "callback_query"},
 		}, &registered)
+		bot.ApprovalCallbacks = err == nil && registered
 		if err != nil || !registered {
 			if current, err := telegramCurrentWebhook(ctx, token); err != nil || current != bot.WebhookURL {
 				fail(w, 502, "Telegram could not register the Cowork webhook. Try again.")
@@ -236,7 +237,11 @@ func provisionTelegramBot(w http.ResponseWriter, ctx context.Context, d *databas
 	return bot, true
 }
 
-type telegramInstallation struct{ WorkspaceID, Agent, Role, Version, Token, Username string }
+type telegramInstallation struct {
+	WorkspaceID, Agent, Role, Version, Token, Username string
+	WebhookURL                                         string `json:",omitempty"`
+	ApprovalCallbacks                                  bool   `json:",omitempty"`
+}
 
 func openTelegramToken(id string, bot telegramBot) (string, error) {
 	aead, err := agentConnectionCipher(false)
@@ -257,7 +262,7 @@ func resolveTelegramInstallation(d *database, id string, bot telegramBot) (teleg
 		return telegramInstallation{}, false, nil
 	}
 	token, err := openTelegramToken(id, bot)
-	return telegramInstallation{workspace, binding, agent.Role, bot.Version, token, bot.Username}, true, err
+	return telegramInstallation{workspace, binding, agent.Role, bot.Version, token, bot.Username, bot.WebhookURL, bot.ApprovalCallbacks}, true, err
 }
 
 func telegramWebhookInstallation(w http.ResponseWriter, version string) {

@@ -39,6 +39,9 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
   const customPosts = new Map<string | null, URLSearchParams>();
   const feedback: { token: string | null; method: string; body: URLSearchParams }[] = [];
   const presenceUpdates: string[] = [];
+  const approvalCards: { channel: string; user: string; blocks: unknown }[] = [];
+  const approvalClaims: { actor: string; decision: string; conversation: string; promptId: string }[] = [];
+  const cardId = 'd'.repeat(32);
   const releaseSlowStatus = Promise.withResolvers<void>();
   const toolStatus = Promise.withResolvers<void>();
   t.after(() => { releaseSlowStatus.resolve(); toolStatus.resolve(); });
@@ -54,15 +57,20 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       ] },
       '/conversations.info': { channel: { name: 'general' } },
       '/chat.postMessage': { ts: '1700000001.000001' },
+      '/chat.postEphemeral': { message_ts: '1700000001.000002' },
       '/assistant.threads.setStatus': {},
     };
-    if (path === '/chat.postMessage') {
+    if (path === '/chat.postMessage' || path === '/chat.postEphemeral') {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = Buffer.concat(chunks).toString();
-      sdkPosts.set(req.headers.authorization, req.headers['content-type']?.includes('application/json')
-        ? JSON.parse(body) : Object.fromEntries(new URLSearchParams(body)));
-      posted.push(req.headers.authorization);
+      const fields = req.headers['content-type']?.includes('application/json') ? JSON.parse(body) : Object.fromEntries(new URLSearchParams(body));
+      if (path === '/chat.postMessage') {
+        sdkPosts.set(req.headers.authorization, fields);
+        posted.push(req.headers.authorization);
+      } else if (fields.blocks) {
+        approvalCards.push({ channel: fields.channel, user: fields.user, blocks: fields.blocks });
+      }
     }
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify(path && replies[path] ? { ok: true, ...replies[path] } : { ok: false, error: 'unknown_method' }));
@@ -164,6 +172,25 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       case '/internal/channel-tools/available': {
         const actor = JSON.parse(String(init?.body));
         return Response.json({ agentID: actor.AgentInstance ?? 'developer' });
+      }
+      case '/internal/channel-tools/approval/request': {
+        const payload = JSON.parse(String(init?.body));
+        assert.equal(payload.SenderID, 'UMEMBER');
+        assert.equal(payload.Data.Tool, 'findTasks');
+        assert.equal(payload.Data.RunID, 'cowork:' + workspace + ':approval-fixture');
+        return Response.json({ ID: cardId });
+      }
+      case '/internal/channel-tools/approval/claim': {
+        const payload = JSON.parse(String(init?.body));
+        assert.equal(payload.Data.ID, cardId);
+        approvalClaims.push({ actor: payload.SenderID, decision: payload.Data.Decision, conversation: payload.Conversation, promptId: payload.Data.PromptID });
+        return Response.json({ error: 'This approval has already been decided.' }, { status: 409 });
+      }
+      case '/internal/channel-tools/approval/prompt': {
+        const payload = JSON.parse(String(init?.body));
+        assert.equal(payload.Conversation, 'slack:CGENERAL:1700000000.000009');
+        assert.deepEqual(payload.Data, { ID: cardId, PromptID: '1700000001.000002' });
+        return Response.json({ ok: true });
       }
       case '/internal/channel-tools/context': {
         const actor = JSON.parse(String(init?.body));
@@ -297,6 +324,11 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
     assert.equal(message.attributes?.user_id, 'UMEMBER');
     const prompt = String(message.contents);
     modelCalls.push(prompt);
+    if (prompt.includes('Approval fixture')) return {
+      runId: 'cowork:' + workspace + ':approval-fixture',
+      text: Promise.resolve(''),
+      fullStream: [{ type: 'tool-call-approval', payload: { toolName: 'findTasks', toolCallId: 'find-call', args: { query: 'review' } } }],
+    };
     if (prompt.includes('timing fixture')) {
       releaseSlowStatus.resolve();
       return {
@@ -555,4 +587,31 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
   assert.equal(digestWrites, 1);
   assert.equal(mailCalls, 1);
   assert.deepEqual(presenceUpdates.sort(), ['AATLAS', 'ANOVA']);
+
+  const approvalEvent = event(installs.ada);
+  approvalEvent.event_id += 'APPROVAL';
+  approvalEvent.event.ts = '1700000000.000009';
+  approvalEvent.event.text = '<@' + installs.ada.bot + '> Approval fixture';
+  assert.equal((await send(canonical, approvalEvent, installs.ada.secret)).status, 200);
+  await Promise.all(turns);
+  assert.equal(approvalCards.length, 1);
+  assert.equal(approvalCards[0].channel, 'CGENERAL');
+  assert.equal(approvalCards[0].user, 'UMEMBER');
+  const blocks = JSON.stringify(approvalCards[0].blocks);
+  for (const label of ['Approve once', 'Always approve', 'Decline']) assert.ok(blocks.includes(label));
+
+  const interactive = new URLSearchParams({ payload: JSON.stringify({
+    type: 'block_actions', api_app_id: installs.ada.app, team: { id: team }, user: { id: 'UMEMBER', name: 'Member' },
+    channel: { id: 'CGENERAL' }, container: { type: 'message', channel_id: 'CGENERAL', is_ephemeral: true,
+      message_ts: '1700000001.000002' },
+    actions: [{ action_id: 'caa', type: 'button', value: cardId }],
+  }) }).toString();
+  const time = Math.floor(Date.now() / 1000);
+  const signature = createHmac('sha256', installs.ada.secret).update(`v0:${time}:${interactive}`).digest('hex');
+  assert.equal((await handler(request(canonical, {
+    method: 'POST', body: interactive, headers: { 'Content-Type': 'application/x-www-form-urlencoded',
+      'x-slack-request-timestamp': String(time), 'x-slack-signature': 'v0=' + signature },
+  }))).status, 200);
+  await Promise.all(turns);
+  assert.deepEqual(approvalClaims, [{ actor: 'UMEMBER', decision: 'always', conversation: 'slack:CGENERAL:', promptId: '1700000001.000002' }]);
 });

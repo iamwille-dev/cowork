@@ -130,6 +130,51 @@ type taskUpdate struct {
 	Assignee, Title, Brief     *string
 }
 
+type taskReview struct {
+	Decision, By, Feedback string
+	At                     time.Time
+}
+
+func reviewTask(w http.ResponseWriter, r *http.Request, d *database, account Account, space *Workspace) {
+	var input struct {
+		ID, ThreadID, Decision, Feedback string
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	feedback := strings.TrimSpace(input.Feedback)
+	if len(feedback) > 4000 || (input.Decision == "changes" && feedback == "") {
+		fail(w, 400, "Describe the requested changes in up to 4,000 characters.")
+		return
+	}
+	status := "Completed"
+	switch input.Decision {
+	case "approve":
+	case "changes":
+		status = "In progress"
+	default:
+		fail(w, 400, "Choose whether to approve the task or request changes.")
+		return
+	}
+	for i := range space.Tasks {
+		task := &space.Tasks[i]
+		if task.ID != input.ID || task.ThreadID != input.ThreadID || !task.visibleTo(account.ID) {
+			continue
+		}
+		now := time.Now()
+		if code, message := applyTaskUpdate(d, space, task, taskUpdate{ExpectedStatus: "Ready for review", Status: status}, now); code != 200 {
+			fail(w, code, message)
+			return
+		}
+		task.Review = &taskReview{Decision: input.Decision, By: account.Name, Feedback: feedback, At: now}
+		if saveTaskChange(w, d, "Could not save the task review.") {
+			view(w, d, account)
+		}
+		return
+	}
+	fail(w, 404, "Task not found in this conversation.")
+}
+
 func applyTaskUpdate(d *database, space *Workspace, task *Task, input taskUpdate, now time.Time) (int, string) {
 	if input.Status == "" && input.Assignee == nil && input.Title == nil && input.Brief == nil {
 		return 400, "Choose a task change."
@@ -150,6 +195,9 @@ func applyTaskUpdate(d *database, space *Workspace, task *Task, input taskUpdate
 			return 409, "Use the schedule controls to manage this task."
 		}
 		updated.Status = input.Status
+		if input.Status == "Ready for review" && task.Status != input.Status {
+			updated.Review = nil
+		}
 	}
 	if input.Assignee != nil {
 		if task.GmailConnectionID != "" {
@@ -250,7 +298,8 @@ func replyBoardTaskMatches(w http.ResponseWriter, space *Workspace, memberID, qu
 	query = strings.ToLower(strings.TrimSpace(query))
 	type match struct {
 		ID, Title, Status, Author string
-		PreviewURL                string `json:",omitempty"`
+		PreviewURL                string      `json:",omitempty"`
+		Review                    *taskReview `json:",omitempty"`
 	}
 	matches := []match{}
 	more := false
@@ -266,7 +315,7 @@ func replyBoardTaskMatches(w http.ResponseWriter, space *Workspace, memberID, qu
 			more = true
 			break
 		}
-		result := match{ID: task.ID, Title: task.Title, Status: task.Status, Author: task.Author}
+		result := match{ID: task.ID, Title: task.Title, Status: task.Status, Author: task.Author, Review: task.Review}
 		for _, artifact := range task.Artifacts {
 			if artifact.Name == "Sandbox preview" {
 				result.PreviewURL = artifact.URL

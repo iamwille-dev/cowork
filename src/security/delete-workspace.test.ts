@@ -7,7 +7,7 @@ import { Memory } from '@mastra/memory';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { createCipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { eraseWorkspace } from './delete-workspace.ts';
 
 test('operator erasure removes synthetic workspace data, revokes Gmail, and preserves another tenant', async t => {
@@ -41,6 +41,13 @@ test('operator erasure removes synthetic workspace data, revokes Gmail, and pres
   const memory=new Memory({storage:store});
   for(const w of [a,b]) await memory.saveThread({thread:{id:`cowork:${w}:default`,resourceId:w,title:'Synthetic',metadata:{workingMemory:w===a?marker:'KEEP'},createdAt:new Date(),updatedAt:new Date()}});
   await store.close();
+  const workflows=createClient({url:`file:${stateDir}/memory.db`});
+  for (const workspace of [a,b]) await workflows.execute({
+    sql: `INSERT INTO mastra_workflow_snapshot(workflow_name,run_id,snapshot,"createdAt","updatedAt")
+      VALUES('agentic-loop',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+    args: [`cowork:${workspace}:${randomUUID()}`, JSON.stringify({ contents: workspace === a ? marker : 'KEEP' })],
+  });
+  workflows.close();
   const slack=createClient({url:`file:${stateDir}/slack-oauth.db`});
   await slack.execute('CREATE TABLE cowork_slack_configuration(workspace TEXT PRIMARY KEY,tokens TEXT)');
   await slack.execute({sql:'INSERT INTO cowork_slack_configuration VALUES(?,?),(?,?)',args:[a,marker,b,'KEEP']});slack.close();
@@ -59,6 +66,9 @@ test('operator erasure removes synthetic workspace data, revokes Gmail, and pres
   assert.equal((await db.query(`SELECT count(*) FROM "${schema}".cowork_drive_items`)).rows[0].count,'1');
   const sqlite=createClient({url:`file:${stateDir}/memory.db`});
   assert.equal((await sqlite.execute('SELECT count(*) AS n FROM mastra_threads')).rows[0].n,1);
+  const remainingRuns = (await sqlite.execute('SELECT run_id FROM mastra_workflow_snapshot')).rows;
+  assert.equal(remainingRuns.length,1);
+  assert.match(String(remainingRuns[0].run_id), new RegExp(`^cowork:${b}:`));
   assert.equal((await sqlite.execute({sql:'SELECT id FROM mastra_threads WHERE "resourceId"=?',args:[b]})).rows.length,1);sqlite.close();
   const kept=createClient({url:`file:${stateDir}/slack-oauth.db`});assert.equal((await kept.execute('SELECT tokens FROM cowork_slack_configuration')).rows[0].tokens,'KEEP');kept.close();
   await assert.rejects(readFile(resolve(stateDir,'artifacts',task,'index.html')));

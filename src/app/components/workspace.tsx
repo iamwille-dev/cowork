@@ -8,7 +8,7 @@ import { useRouter } from 'next/navigation';
 import { useAuth, useClerk } from '@clerk/nextjs';
 import { ArrowLeftIcon, PlusIcon, UserPlusIcon } from '@heroicons/react/24/outline';
 import { WorkspaceGuestTopbar, WorkspaceShell } from '../../sidebar';
-import { Conversation } from '../../chat';
+import { Conversation, type ActionApproval } from '../../chat';
 import { ConversationIndex, threadRoute, type Message, type Thread } from '../../conversations';
 import { ReminderCalendar } from '../../reminders';
 import { Settings, type GitProvider } from '../../settings';
@@ -34,6 +34,7 @@ type WorkspaceData = {
   managedConnections?: boolean;
   gitTokenStatus?: Partial<Record<GitProvider, boolean>>;
   viewerId: string;
+  actionApprovals?: ActionApproval[];
   members: string[];
   directory: TeamMember[];
   teamInvites?: TeamInvitation[];
@@ -252,6 +253,15 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
     finally { pending.current = false; setBusy(false); }
   }
 
+  async function writeDecision(path: 'approval/decide' | 'task/review', data: object) {
+    let message = 'Wait for the current workspace action to finish.';
+    const saved = await run(async () => setState(await api<WorkspaceData>(path, data)), (error) => { message = error; });
+    if (!saved) {
+      void refresh();
+      throw new Error(message);
+    }
+  }
+
   const write = async (path: string, data: object) => {
     const result = await api<WorkspaceData>(path, data);
     setState(result);
@@ -404,8 +414,11 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
             <Conversation key={current.ID} role={selectedAgent?.Role ?? workspace.Role} agentName={selectedAgent?.Name} viewer={state.name} threadId={current.ID}
               readOnly={removedAgent || Boolean(current.TelegramTopic || current.Slack)} channel={current.Slack ? 'Slack' : current.TelegramTopic ? 'Telegram' : undefined}
               readOnlyMessage={removedAgent ? 'The agent for this conversation was removed. Start a new conversation to continue.' : undefined}
-              messages={current.Messages ?? []}
-              tasks={tasks.filter((task) => !task.PrivateMemberID && (task.ThreadID ?? '') === current.ID && (task.Status === 'Ready for review' || task.Status === 'Failed' || task.Status === 'Blocked'))}
+              messages={current.Messages ?? []} busy={busy} approvals={state.actionApprovals}
+              decideApproval={(approval, decision) => writeDecision('approval/decide', { ID: approval.ID, ThreadID: current.ID, Decision: decision })}
+              reviewTask={(task, decision, feedback) => writeDecision('task/review', { ID: task.ID, ThreadID: current.ID, Decision: decision, Feedback: feedback })}
+              tasks={tasks.filter((task) => !task.PrivateMemberID && (task.ThreadID ?? '') === current.ID &&
+                (task.Review || task.Status === 'Ready for review' || task.Status === 'Failed' || task.Status === 'Blocked'))}
               send={async (transport) => {
                 await run(async () => {
                   try { await transport(); } finally { setState(await api<WorkspaceData>('workspace')); }

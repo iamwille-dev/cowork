@@ -5,7 +5,7 @@ import { json } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { Agent } from '@mastra/core/agent';
 import { MockLanguageModelV4 } from 'ai/test';
-import { agentConnection } from './agent-connection.ts';
+import { agentConnection, executeApprovedAction } from './agent-connection.ts';
 
 const connectionSchema = { type: 'object', properties: { connection_id: { type: 'string' } }, required: ['connection_id'] };
 const commitsSchema = {
@@ -46,6 +46,7 @@ test('discovers MCP tools and permits calls only for the selected agent’s gran
       result = { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } };
     } else if (body.method === 'tools/list') {
       result = body.params?.cursor ? { tools: [
+        { name: 'github_create_issue', inputSchema: connectionSchema, annotations: { readOnlyHint: false } },
         { name: 'github_list_commits', inputSchema: commitsSchema, annotations: { readOnlyHint: true } },
         { name: 'github_publish_release', inputSchema: connectionSchema, annotations: { readOnlyHint: false } },
         { name: 'instagram_list_posts', inputSchema: connectionSchema, annotations: { readOnlyHint: true } },
@@ -58,6 +59,8 @@ test('discovers MCP tools and permits calls only for the selected agent’s gran
           { id: 'granted', kind: 'github' }, { id: 'other', kind: 'github' }, { id: 'mail', kind: 'gmail' },
           { id: 'ig', kind: 'instagram', label: '@example' }, { id: 'fb', kind: 'facebook', label: 'Example Page' },
         ] } };
+      } else if (body.params.name === 'github_create_issue') {
+        result = { content: [], structuredContent: { data: { number: 42 } } };
       } else if (body.params.name === 'instagram_list_posts') {
         result = { isError: true, content: [{ type: 'text', text: 'SOCIAL_REAUTH_REQUIRED' }] };
       } else {
@@ -79,9 +82,9 @@ test('discovers MCP tools and permits calls only for the selected agent’s gran
   });
   const context = { AgentConnectionWorkspace: 'test', AgentConnectionKey: 'test-key', AgentConnectionIDs: ['granted'] };
   const { connection, tools } = await agentConnection(context);
-  assert.deepEqual(Object.keys(tools.agentConnection).sort(), ['github_list_commits', 'github_publish_release', 'list_connections']);
+  assert.deepEqual(Object.keys(tools.agentConnection).sort(), ['github_create_issue', 'github_list_commits', 'github_publish_release', 'list_connections']);
   assert.deepEqual(await tools.agentConnection.list_connections.execute?.({}), {
-    connections: [{ id: 'granted', kind: 'github', tools: ['github_list_commits', 'github_publish_release'] }],
+    connections: [{ id: 'granted', kind: 'github', tools: ['github_create_issue', 'github_list_commits', 'github_publish_release'] }],
   });
   assert.ok(connection);
   await connection.connect(async (client) => {
@@ -114,7 +117,7 @@ test('discovers MCP tools and permits calls only for the selected agent’s gran
   assert.deepEqual(calls[1]?.arguments, commitArgs);
 
   const withMail = await agentConnection({ ...context, AgentConnectionIDs: ['granted', 'mail'] });
-  assert.deepEqual(Object.keys(withMail.tools.agentConnection).sort(), ['github_list_commits', 'github_publish_release', 'gmail_search', 'list_connections']);
+  assert.deepEqual(Object.keys(withMail.tools.agentConnection).sort(), ['github_create_issue', 'github_list_commits', 'github_publish_release', 'gmail_search', 'list_connections']);
   const denied = await agentConnection({ ...context, AgentConnectionIDs: [] });
   assert.deepEqual(Object.keys(denied.tools.agentConnection), ['list_connections']);
   assert.equal(calls.length, 3);
@@ -138,4 +141,16 @@ test('discovers MCP tools and permits calls only for the selected agent’s gran
   assert.deepEqual(await social.tools.agentConnection.instagram_list_posts.execute?.({ connection_id: 'ig' }), {
     error: 'Ask the workspace owner to reconnect this account and grant read access in Agent Connections.',
   });
+
+  const issue = { connection_id: 'granted', owner: 'example', repo: 'demo', title: 'Fix a typo', body: 'Exact proposed text.' };
+  const approval = {
+    Kind: 'github_create_issue' as const, ConnectionID: issue.connection_id,
+    Owner: issue.owner, Repo: issue.repo, Title: issue.title, Body: issue.body,
+  };
+  assert.deepEqual(await executeApprovedAction({ ...context, Approval: approval }), { IssueNumber: 42 });
+  assert.deepEqual(calls.filter(({ name }) => name === 'github_create_issue'), [
+    { name: 'github_create_issue', arguments: issue },
+  ]);
+  assert.deepEqual(await executeApprovedAction({ ...context, AgentConnectionIDs: ['other'], Approval: approval }),
+    { Error: 'The selected GitHub account is no longer available.' });
 });

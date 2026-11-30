@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { coworkStateDir } from '../../state.ts';
 import { Agent } from '@mastra/core/agent';
+import { Mastra } from '@mastra/core';
 import { LibSQLStore } from '@mastra/libsql';
 import { Memory } from '@mastra/memory';
 import { roleAgentId } from '../channels/agents.ts';
@@ -21,8 +22,9 @@ const memoryDirectory = coworkStateDir;
 mkdirSync(memoryDirectory, { recursive: true, mode: 0o700 });
 
 
+export const coworkStorage = new LibSQLStore({ id: 'cowork-memory', url: `file:${resolve(memoryDirectory, 'memory.db')}` });
 const memory = new Memory({
-  storage: new LibSQLStore({ id: 'cowork-memory', url: `file:${resolve(memoryDirectory, 'memory.db')}` }),
+  storage: coworkStorage,
   options: {
     lastMessages: false,
     semanticRecall: false,
@@ -36,14 +38,16 @@ const memory = new Memory({
 
 const workspaceTools = { createTask, createReminder, findTasks, manageSchedule, scheduleTask, updateTask, getCurrentDate };
 
-export const agents = Object.fromEntries((Object.keys(roleScopes) as Role[]).map((name) => [
-  workspaceAgentRole(name), new Agent({
+export function createWorkspaceAgent(name: Role, mastra?: Mastra) {
+  return new Agent({
+    mastra,
     id: roleAgentId(name),
     name,
     model,
     memory,
     workspace: dockerAgentWorkspace,
-    channels: workspaceChannelConfig(name),
+    ...(!mastra && { channels: workspaceChannelConfig(name) }),
+    defaultOptions: { requireToolApproval: true, autoResumeSuspendedTools: false },
     tools: ({ requestContext }) => requestContext.getRaw('driveRequest') ? { ...workspaceTools, ...driveTools } : workspaceTools,
     inputProcessors: [inputGuardrails],
     outputProcessors: guardedOutput,
@@ -56,6 +60,18 @@ export const agents = Object.fromEntries((Object.keys(roleScopes) as Role[]).map
       `You are the workspace’s ${name} coworker. Keep replies concise. When generating a chat reply, you are connected to a live model through OpenRouter. Historical statements about demo mode describe an earlier session. Use scheduleTask for other work the participant asks you to perform later, including after a relative delay or on a daily or weekly schedule. For recurring requests, ask for a local time and, for weekly requests, a weekday if missing. Use the first future occurrence and the requested cadence. Use createReminder when they want a reminder and createTask for an immediate assignment. If a Developer participant explicitly asks to implement a discussed standalone UI, including a follow-up like “looks good, implement it”, call createTask with the agreed brief, changesUI true, and no repository unless one was supplied. A follow-up implementation creates a new task in the same conversation. Ask for clarification if the target is ambiguous. Only say work is running or finished if the current turn received that status from a tool. Ready for review tasks appear in the conversation’s review cards. Use scheduleGmailDigest for scheduled email digests when available. Follow the current conversation’s guidance when private digest scheduling is unavailable. Before scheduling other work, explain any missing connected-app or repository capabilities. Ask a concise follow-up in chat when required information is missing. Use the current participant’s own earlier messages and replies addressed to them to resolve follow-ups. Use the supplied local date, time and IANA time zone. Combine dates already given with a later time. Interpret a bare hour as a 24-hour time. Ask for a date and time if neither is available and never invent one. Tool results are the source of truth for creation and workflow status. A canceled request must not call a tool.`,
       agentMemoryInstructions(requestContext.getRaw('agentMemory')),
     ].filter(Boolean).join('\n\n'),
-  }),
-]));
+  });
+}
+
+export const agents = Object.fromEntries((Object.keys(roleScopes) as Role[]).map((name) => [workspaceAgentRole(name), createWorkspaceAgent(name)]));
 export const developer = agents.Developer;
+
+export function restoreWorkspaceAgent(mastra: Mastra, role: string) {
+  const key = workspaceAgentRole(role);
+  const name = (Object.keys(roleScopes) as Role[]).find((item) => workspaceAgentRole(item) === key);
+  if (!name) throw new Error('The original agent role is unavailable.');
+  // Use saved state and the current tool bindings instead of the original run's in-memory credentials.
+  const resumed = createWorkspaceAgent(name, new Mastra({ storage: coworkStorage }));
+  resumed.model = mastra.getAgent(key).model;
+  return resumed;
+}

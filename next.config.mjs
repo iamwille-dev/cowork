@@ -1,4 +1,5 @@
 export default {
+  serverExternalPackages: ['@copilotkit/runtime'],
   async rewrites() {
     return [
       { source: '/integrations/agent-connections/:path*', destination: 'http://127.0.0.1:4000/integrations/agent-connections/:path*' },

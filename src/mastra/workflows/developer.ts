@@ -9,6 +9,7 @@ import { coworkStateDir } from '../../state.ts';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { captureStandalonePreview, implementStandalone } from './standalone.ts';
+import { requireToolApproval, webApprovalRequired, workspaceRunId, type ToolGrant } from '../approvals.ts';
 
 export const dataRoot = resolve(coworkStateDir, 'artifacts');
 const taskSchema = z.object({
@@ -113,8 +114,12 @@ const execute = createStep({
         const planned = await developer.generate(brief, {
           system: 'Write an implementation plan in Markdown, with verification and acceptance criteria.',
           activeTools: requestContext?.getRaw('driveRequest') ? driveReadToolIDs : [], maxSteps: 4, requestContext, abortSignal: AbortSignal.timeout(24_000),
+          requireToolApproval: requireToolApproval(requestContext?.getRaw('toolGrants') as ToolGrant[] | undefined),
+          autoResumeSuspendedTools: false,
+          runId: workspaceRunId(task.WorkspaceID),
         });
         if (planned.tripwire) throw new Error(guardrailReply(planned.tripwire));
+        if (planned.finishReason === 'suspended') throw new Error(webApprovalRequired);
         plan = planned.text;
       } else {
         plan = `# ${task.Title}\n\n## Brief\n\n${task.Brief}\n\n## Plan\n\n1. Build the requested UI as a standalone preview.\n2. Verify the page renders at 1280 × 800.\n3. Share the preview and screenshot for review.\n`;

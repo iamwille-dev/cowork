@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { dataRoot, openSandboxPreview } from './mastra/workflows/developer.ts';
 import { staticPreviewPolicy } from './mastra/workflows/standalone.ts';
 import { respond, runBackgroundTask, runGmailDigest, runTask } from './mastra/cowork.ts';
+import { executeApprovedAction } from './mastra/tools/agent-connection.ts';
 import { gmailDigestConnection, gmailDigestUnavailable } from './mastra/gmail-digest.ts';
 import { checkTaskScope } from './mastra/classifiers/agent-request.ts';
 import { startDockerSandboxCleanup } from './mastra/docker-workspace.ts';
@@ -45,7 +46,7 @@ async function worker(request: IncomingMessage, response: ServerResponse) {
       response.end(bytes);
       return;
     }
-    if (request.method !== 'POST' || !['/task', '/chat', '/scheduled-task', '/task-scope', '/gmail-digest-check', '/gmail-digest'].includes(url)) {
+    if (request.method !== 'POST' || !['/task', '/chat', '/approval', '/scheduled-task', '/task-scope', '/gmail-digest-check', '/gmail-digest'].includes(url)) {
       response.writeHead(404).end();
       return;
     }
@@ -61,20 +62,23 @@ async function worker(request: IncomingMessage, response: ServerResponse) {
     }
     const payload = JSON.parse(Buffer.concat(chunks).toString());
     const session = request.headers['x-cowork-session'];
+    const validSession = typeof session === 'string' && /^[a-f0-9]{48}(?:\.\d+\.[a-f0-9]{64})?$/.test(session) ? session : undefined;
     let result;
-    if (url === '/task-scope') {
+    if (url === '/approval') {
+      result = payload.Resume ? await respond(payload, validSession) : await executeApprovedAction(payload);
+    } else if (url === '/task-scope') {
       const scope = await checkTaskScope(payload.Role, payload.Task);
       result = scope.allowed ? { ScopeAllowed: true } : { Error: scope.message, ScopeUnavailable: scope.unavailable };
     } else if (url === '/gmail-digest-check') {
       result = await gmailDigestConnection(payload, payload.Task.GmailConnectionID)
         ? { ScopeAllowed: true } : { Error: gmailDigestUnavailable };
     } else if (url === '/gmail-digest') result = await runGmailDigest(payload);
-    else if (url === '/task') result = await runTask({ ...payload.Task, WorkspaceID: payload.WorkspaceID }, payload.AgentMemory, payload.DriveGrant);
+    else if (url === '/task') result = await runTask({ ...payload.Task, WorkspaceID: payload.WorkspaceID }, payload.AgentMemory, payload.DriveGrant, payload.ToolGrants);
     else if (url === '/scheduled-task') result = await runBackgroundTask(payload);
     else if (payload.ChannelActor?.Channel === 'telegram') {
-      const reply = liveModel && await respondFromChannel(mastra, payload.ChannelActor, payload.Messages, { telegramThreadId: payload.ThreadID });
-      result = { Reply: reply || '' };
-    } else result = await respond(payload, typeof session === 'string' && /^[a-f0-9]{48}(?:\.\d+\.[a-f0-9]{64})?$/.test(session) ? session : undefined);
+      const turn = liveModel && await respondFromChannel(mastra, payload.ChannelActor, payload.Messages, { telegramThreadId: payload.ThreadID });
+      result = turn || { Reply: '' };
+    } else result = await respond(payload, validSession);
     response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
   } catch (error) {
     console.error('Cowork worker request failed:', error instanceof Error ? error.name : 'Unknown error');

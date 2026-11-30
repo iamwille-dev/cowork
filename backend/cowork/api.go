@@ -30,10 +30,11 @@ type Account struct {
 type Message struct {
 	Author, Text    string
 	At              time.Time
-	Agent           bool   `json:",omitempty"`
-	SenderID        string `json:",omitempty"`
-	TelegramMessage string `json:",omitempty"`
-	SlackMessage    string `json:",omitempty"`
+	Agent           bool     `json:",omitempty"`
+	SenderID        string   `json:",omitempty"`
+	TelegramMessage string   `json:",omitempty"`
+	SlackMessage    string   `json:",omitempty"`
+	ApprovalIDs     []string `json:",omitempty"`
 }
 type Artifact struct{ Name, URL string }
 type TaskNote struct {
@@ -60,17 +61,18 @@ type Task struct {
 	UI                                                  bool
 	Steps                                               []string
 	Artifacts                                           []Artifact
-	Notes                                               []TaskNote `json:",omitempty"`
-	QueuedAt                                            *time.Time `json:",omitempty"`
-	RetryAfter                                          *time.Time `json:",omitempty"`
-	ScheduledFor                                        *time.Time `json:",omitempty"`
-	ScheduledStarted                                    *time.Time `json:",omitempty"`
-	WorkflowStarted                                     *time.Time `json:",omitempty"`
-	ScheduledTimeZone                                   string     `json:",omitempty"`
-	Recurrence                                          string     `json:",omitempty"`
-	RecurrenceStart                                     *time.Time `json:",omitempty"`
-	RunRecurrence                                       string     `json:",omitempty"`
-	Result                                              string     `json:",omitempty"`
+	Notes                                               []TaskNote  `json:",omitempty"`
+	QueuedAt                                            *time.Time  `json:",omitempty"`
+	RetryAfter                                          *time.Time  `json:",omitempty"`
+	ScheduledFor                                        *time.Time  `json:",omitempty"`
+	ScheduledStarted                                    *time.Time  `json:",omitempty"`
+	WorkflowStarted                                     *time.Time  `json:",omitempty"`
+	ScheduledTimeZone                                   string      `json:",omitempty"`
+	Recurrence                                          string      `json:",omitempty"`
+	RecurrenceStart                                     *time.Time  `json:",omitempty"`
+	RunRecurrence                                       string      `json:",omitempty"`
+	Result                                              string      `json:",omitempty"`
+	Review                                              *taskReview `json:",omitempty"`
 }
 type Reminder struct {
 	ID, Text, Author string
@@ -95,6 +97,9 @@ type Workspace struct {
 	AgentMemories           map[string]map[string]agentMemory `json:",omitempty"`
 	RemovedAgentRoles       map[string]bool                   `json:",omitempty"`
 	OnboardingStep          string                            `json:",omitempty"`
+	ActionApprovals         []actionApproval                  `json:",omitempty"`
+	ChannelApprovals        []channelApproval                 `json:",omitempty"`
+	ToolGrants              map[string][]toolGrant            `json:",omitempty"`
 }
 
 var roles = map[string]bool{"Developer": true, "Product Manager": true, "Sales Lead": true, "Social Media": true}
@@ -133,6 +138,10 @@ func tokenFor(r *http.Request) string {
 }
 func view(w http.ResponseWriter, d *database, a Account) {
 	space := *d.Workspaces[a.Workspace]
+	approvals := approvalViews(space.ActionApprovals, a.ID, time.Now())
+	space.ActionApprovals = nil
+	space.ChannelApprovals = nil
+	space.ToolGrants = nil
 	if space.Tasks != nil {
 		tasks := make([]Task, 0, len(space.Tasks))
 		for _, task := range space.Tasks {
@@ -172,7 +181,7 @@ func view(w http.ResponseWriter, d *database, a Account) {
 	if !isOwner {
 		space.Invite = ""
 	}
-	jsonReply(w, 200, map[string]any{"name": a.Name, "admin": admin, "workspace": space, "members": members, "directory": directory, "viewerId": a.ID, "threadInvitations": invitations, "teamInvites": invites, "agentMemories": agentMemories, "gitTokenStatus": gitTokenStatus(d.GitTokens[space.ID]), "telegramBot": d.TelegramBots[space.ID].Username, "telegramAgents": telegramAgentSettings(d, space.ID), "agentConnectionHasKey": admin && d.AgentConnectionKeys[space.ID] != "", "managedConnections": clerkEnabled() && os.Getenv("AGENT_CONNECTIONS_ENABLED") == "1"})
+	jsonReply(w, 200, map[string]any{"name": a.Name, "admin": admin, "workspace": space, "members": members, "directory": directory, "viewerId": a.ID, "threadInvitations": invitations, "teamInvites": invites, "agentMemories": agentMemories, "actionApprovals": approvals, "gitTokenStatus": gitTokenStatus(d.GitTokens[space.ID]), "telegramBot": d.TelegramBots[space.ID].Username, "telegramAgents": telegramAgentSettings(d, space.ID), "agentConnectionHasKey": admin && d.AgentConnectionKeys[space.ID] != "", "managedConnections": clerkEnabled() && os.Getenv("AGENT_CONNECTIONS_ENABLED") == "1"})
 }
 
 type credentials struct{ Name, Email, Password, Role, Invite string }
@@ -225,19 +234,22 @@ func authenticate(w http.ResponseWriter, r *http.Request, d *database, action st
 }
 
 type workerRequest struct {
-	ChannelActor             *channelActor     `json:",omitempty"`
-	GitTokens                map[string]string `json:",omitempty"`
-	Guest                    bool              `json:",omitempty"`
-	AgentConnectionWorkspace string            `json:",omitempty"`
-	AgentConnectionKey       string            `json:",omitempty"`
-	AgentConnectionIDs       *[]string         `json:",omitempty"`
-	AgentConnectionPaused    bool              `json:",omitempty"`
-	CanScheduleGmailDigest   bool              `json:",omitempty"`
-	GmailDigestBlocker       string            `json:",omitempty"`
-	UseWorkspaceMemory       bool              `json:",omitempty"`
-	DriveGrant               string            `json:",omitempty"`
-	WorkspaceID              string            `json:",omitempty"`
-	ThreadID                 string            `json:",omitempty"`
+	Approval                 *approvalAction     `json:",omitempty"`
+	Resume                   *toolApprovalResume `json:",omitempty"`
+	ToolGrants               []toolGrant         `json:",omitempty"`
+	ChannelActor             *channelActor       `json:",omitempty"`
+	GitTokens                map[string]string   `json:",omitempty"`
+	Guest                    bool                `json:",omitempty"`
+	AgentConnectionWorkspace string              `json:",omitempty"`
+	AgentConnectionKey       string              `json:",omitempty"`
+	AgentConnectionIDs       *[]string           `json:",omitempty"`
+	AgentConnectionPaused    bool                `json:",omitempty"`
+	CanScheduleGmailDigest   bool                `json:",omitempty"`
+	GmailDigestBlocker       string              `json:",omitempty"`
+	UseWorkspaceMemory       bool                `json:",omitempty"`
+	DriveGrant               string              `json:",omitempty"`
+	WorkspaceID              string              `json:",omitempty"`
+	ThreadID                 string              `json:",omitempty"`
 	Task                     Task
 	Role                     string
 	AgentName                string   `json:",omitempty"`
@@ -246,6 +258,9 @@ type workerRequest struct {
 	Messages                 []Message
 }
 type workerResponse struct {
+	ApprovalRequests []approvalAction
+	ApprovalCard     *channelApprovalCard
+	IssueNumber      int
 	Reply            string
 	Note             string
 	AgentMemory      *[]string
@@ -277,9 +292,15 @@ func worker(ctx context.Context, path string, input workerRequest, session strin
 		taskClient := *workerClient
 		taskClient.Timeout = 0
 		client = &taskClient
-	case "chat":
+	case "chat", "approval":
 		request.Header.Set("X-Cowork-Session", session)
-		client = &http.Client{Timeout: 180 * time.Second}
+		if path == "chat" {
+			client = &http.Client{Timeout: 180 * time.Second}
+		} else if input.Resume != nil {
+			approvalClient := *workerClient
+			approvalClient.Timeout = 180 * time.Second
+			client = &approvalClient
+		}
 	}
 	res, err := client.Do(request)
 	if err != nil {
@@ -429,6 +450,14 @@ func API(w http.ResponseWriter, r *http.Request) {
 	}
 	if route == "task/update" {
 		updateBoardTask(w, r, d, account, space)
+		return
+	}
+	if route == "task/review" {
+		reviewTask(w, r, d, account, space)
+		return
+	}
+	if route == "approval/decide" {
+		decideApproval(w, r, d, account, space)
 		return
 	}
 	if route == "task/find" {
@@ -619,9 +648,6 @@ func runAgent(w http.ResponseWriter, r *http.Request, d *database, a Account, sp
 		fail(w, http.StatusConflict, "The agent for this conversation was removed. Start a new conversation to continue.")
 		return
 	}
-	agent := space.threadAgent(input.ThreadID)
-	request := workerRequest{Role: agent.Role, AgentName: agent.Name, WorkspaceID: space.ID, ThreadID: input.ThreadID}
-	hasGuests := hasActiveGuestGrant(d, space.ID, input.ThreadID)
 	if telegramThread(space, input.ThreadID) || slackLinked(space, input.ThreadID) {
 		fail(w, 403, "Reply to this conversation in its messaging channel.")
 		return
@@ -635,46 +661,14 @@ func runAgent(w http.ResponseWriter, r *http.Request, d *database, a Account, sp
 	if err != nil || input.TimeZone == "Local" {
 		location = time.UTC
 	}
-	request.TimeZone = location.String()
-	request.UseWorkspaceMemory = !hasGuests
-	if !hasGuests {
-		request.DriveGrant = newDriveGrant(space, a.ID, input.ThreadID, agent.ID, nil)
+	agent := space.threadAgent(input.ThreadID)
+	request, memoryRevision, err := prepareWebTurn(d, space, a, agent, input.ThreadID, location.String())
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
 	}
-	request.CanScheduleGmailDigest = a.ID == space.Owner && !hasGuests && space.AgentConnectionEnabled
 	*messages = append(*messages, Message{Author: a.Name, Text: input.Text, At: time.Now(), SenderID: a.ID})
 	request.Messages = (*messages)[max(0, len(*messages)-24):]
-
-	memory := space.memoryFor(a.ID, agent.ID)
-	if !hasGuests {
-		request.AgentMemory = memory.Items
-	}
-	if agent.ID != "" {
-		ids := append([]string{}, agent.ConnectionIDs...)
-		request.AgentConnectionIDs = &ids
-	}
-	request.AgentConnectionPaused = !space.AgentConnectionEnabled && d.AgentConnectionKeys[space.ID] != ""
-	if space.AgentConnectionEnabled && (agent.ID == "" || len(agent.ConnectionIDs) > 0) && protectCredentialThread(d, space.ID, input.ThreadID) {
-		request.AgentConnectionWorkspace = space.ID
-		if stored := d.AgentConnectionKeys[space.ID]; stored != "" {
-			aead, err := agentConnectionCipher(false)
-			if err == nil {
-				request.AgentConnectionKey, err = openAgentConnectionKey(aead, space.ID, stored)
-			}
-			if err != nil {
-				fail(w, 500, "Could not unlock the saved Agent Connection key.")
-				return
-			}
-		}
-	}
-
-	if agent.ID == "" && len(d.GitTokens[space.ID]) > 0 && protectCredentialThread(d, space.ID, input.ThreadID) {
-		tokens, err := unlockGitTokens(space.ID, d.GitTokens[space.ID])
-		if err != nil {
-			fail(w, 500, "Could not unlock the saved Git tokens.")
-			return
-		}
-		request.GitTokens = tokens
-	}
 
 	if !saveTaskChange(w, d, "Could not save request.") {
 		return
@@ -697,26 +691,10 @@ func runAgent(w http.ResponseWriter, r *http.Request, d *database, a Account, sp
 			fail(w, 409, "Message saved. Guest access changed while the agent was replying.")
 			return
 		}
-		messages = threadMessages(space, input.ThreadID)
-		if messages == nil {
+		if !recordWebReply(space, a, agent, request, memoryRevision, result) {
 			fail(w, 404, "Conversation not found.")
 			return
 		}
-		if request.UseWorkspaceMemory && result.AgentMemory != nil {
-			items, memoryErr := normalizeAgentMemory(*result.AgentMemory)
-			if memoryErr == nil {
-				memoryErr = space.replaceAgentMemory(a.ID, agent.ID, memory.Revision, items)
-			}
-			confirmation := "Agent memory updated."
-			if space.canManage(a) {
-				confirmation += " View it in Settings → Agents."
-			}
-			if memoryErr != nil {
-				confirmation = memoryErr.Error()
-			}
-			result.Reply = strings.TrimSpace(result.Reply + "\n\n" + confirmation)
-		}
-		*messages = append(*messages, Message{Author: request.AgentName, Text: result.Reply, At: time.Now(), Agent: true})
 	}
 	if save(latest) != nil {
 		fail(w, 500, "Could not save result.")
