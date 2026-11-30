@@ -13,6 +13,7 @@ import (
 type driveGrant struct {
 	WorkspaceID, MemberID, ThreadID, TaskID, AgentID string
 	Started, Expires                                 int64
+	PrivateChannel                                   bool `json:",omitempty"`
 }
 
 func newDriveGrant(space *Workspace, member, thread, agent string, task *Task) string {
@@ -20,6 +21,10 @@ func newDriveGrant(space *Workspace, member, thread, agent string, task *Task) s
 	if task != nil {
 		grant.TaskID, grant.Started = task.ID, taskRunStarted(*task).UnixNano()
 	}
+	return signDriveGrant(grant)
+}
+
+func signDriveGrant(grant driveGrant) string {
 	raw, _ := json.Marshal(grant)
 	payload := base64.RawURLEncoding.EncodeToString(raw)
 	return payload + "." + hex.EncodeToString(signWorkerSession("drive:"+payload))
@@ -55,6 +60,10 @@ func authorizeDriveWorker(d *database, grant driveGrant) (*Workspace, driveActor
 		telegramThread(space, grant.ThreadID) || slackLinked(space, grant.ThreadID) {
 		return nil, driveActor{}, false
 	}
+	if grant.PrivateChannel {
+		agent, active := space.agent(grant.AgentID)
+		return space, driveActor{Account: account, AgentName: agent.Name, Source: "chat"}, active && agent.ID == grant.AgentID
+	}
 	if grant.TaskID != "" {
 		for _, task := range space.Tasks {
 			if task.ID != grant.TaskID || task.Status != "Running" || task.ThreadID != grant.ThreadID ||
@@ -86,7 +95,7 @@ func driveWorkerActor(grant driveGrant) (*Workspace, driveActor, error) {
 	if !ok {
 		return nil, driveActor{}, nil
 	}
-	if (grant.TaskID == "" || grant.ThreadID != "") && !d.AgentConnectionThreads[space.ID][grant.ThreadID] {
+	if !grant.PrivateChannel && (grant.TaskID == "" || grant.ThreadID != "") && !d.AgentConnectionThreads[space.ID][grant.ThreadID] {
 		// The first drive access makes the thread ineligible for guest sharing.
 		// Saving under the same lock as invitations prevents a sharing race.
 		protectCredentialThread(d, space.ID, grant.ThreadID)

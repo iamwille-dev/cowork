@@ -31,7 +31,8 @@
         "im:read",
         "mpim:history",
         "mpim:read",
-        "users:read"
+        "users:read",
+        "users:read.email"
       ]
     }
   },

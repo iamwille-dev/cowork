@@ -13,6 +13,37 @@ type slackThread struct {
 }
 
 var slackPublicThread = regexp.MustCompile(`^slack:C[A-Z0-9]+:[0-9]+\.[0-9]+$`)
+var slackDirectMessage = regexp.MustCompile(`^slack:D[A-Z0-9]+:([0-9]+\.[0-9]+)?$`)
+
+func slackDMMember(d *database, space *Workspace, actor channelActor) (Account, bool) {
+	if actor.Channel != "slack" || !slackDirectMessage.MatchString(actor.Conversation) {
+		return Account{}, false
+	}
+	email := strings.ToLower(strings.TrimSpace(actor.VerifiedSlackEmail))
+	if email == "" || len(email) > 254 {
+		return Account{}, false
+	}
+	member := d.Accounts[email]
+	return member, member.ID != "" && member.Workspace == space.ID
+}
+
+func slackGmailDigestOwner(d *database, space *Workspace, actor channelActor) (Account, string) {
+	if actor.Channel != "slack" {
+		return Account{}, "The workspace owner can schedule a private Gmail digest in Cowork web chat."
+	}
+	if !slackDirectMessage.MatchString(actor.Conversation) {
+		return Account{}, "Ask in a direct message with this Slack agent to set up a private Gmail digest."
+	}
+	email := strings.ToLower(strings.TrimSpace(actor.VerifiedSlackEmail))
+	if email == "" || len(email) > 254 {
+		return Account{}, "Cowork could not verify your Slack email. Confirm it in Slack and ask the workspace owner to reconnect this agent from Settings → Messaging channels, or schedule the digest in Cowork web chat."
+	}
+	owner, ok := slackDMMember(d, space, actor)
+	if !ok || owner.ID != space.Owner {
+		return Account{}, "Scheduling a private Gmail digest requires the Cowork workspace owner’s verified Slack email to match their Cowork account email."
+	}
+	return owner, ""
+}
 
 func slackAgent(space *Workspace, agent string) (workspaceAgent, bool) {
 	if id, managed := strings.CutPrefix(agent, "agent:"); managed {

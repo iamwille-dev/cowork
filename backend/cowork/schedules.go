@@ -10,6 +10,7 @@ import (
 
 type taskSchedule struct {
 	Title, Brief, ThreadID, TimeZone, Recurrence, Assignee, GmailConnectionID string
+	LocalDue                                                                  string
 	Repository                                                                string
 	UI                                                                        bool
 	Due                                                                       *time.Time
@@ -21,22 +22,42 @@ func scheduleTask(w http.ResponseWriter, r *http.Request, d *database, a Account
 	if !decode(w, r, &input) {
 		return
 	}
-	saveTaskSchedule(r.Context(), w, d, a, space, input, space.threadAgent(input.ThreadID))
+	if saveTaskSchedule(r.Context(), w, d, a, space, input, space.threadAgent(input.ThreadID)) != nil {
+		view(w, d, a)
+	}
 }
 
-func saveTaskSchedule(ctx context.Context, w http.ResponseWriter, d *database, a Account, space *Workspace, input taskSchedule, fallback workspaceAgent) {
+func saveTaskSchedule(ctx context.Context, w http.ResponseWriter, d *database, a Account, space *Workspace, input taskSchedule, fallback workspaceAgent) *Task {
 	if threadMessages(space, input.ThreadID) == nil {
 		fail(w, 404, "Conversation not found.")
-		return
+		return nil
 	}
 	title, brief := strings.TrimSpace(input.Title), strings.TrimSpace(input.Brief)
 	if title == "" || len(title) > 120 || brief == "" || len(brief) > 6000 || len(input.Repository) > 500 {
 		fail(w, 400, "Enter a title and a task brief within the displayed limits.")
-		return
+		return nil
+	}
+	location, err := time.LoadLocation(input.TimeZone)
+	if input.LocalDue != "" {
+		const format = "2006-01-02T15:04"
+		if input.GmailConnectionID == "" || input.Due != nil || input.DelaySeconds != 0 ||
+			input.TimeZone == "" || input.TimeZone == "Local" || err != nil {
+			fail(w, 400, "Choose a local first run and a valid IANA time zone for the Gmail digest.")
+			return nil
+		}
+		localDue, err := time.ParseInLocation(format, input.LocalDue, location)
+		if err != nil || localDue.Format(format) != input.LocalDue {
+			fail(w, 400, "Choose a valid local first run in the selected time zone.")
+			return nil
+		}
+		input.Due = &localDue
+	}
+	if err != nil || input.TimeZone == "Local" {
+		location = time.UTC
 	}
 	if input.Recurrence != "" && (recurrenceDays(input.Recurrence) == 0 || input.Due == nil || input.DelaySeconds != 0) {
 		fail(w, 400, "Choose a first run date and time for a daily or weekly schedule.")
-		return
+		return nil
 	}
 	now := time.Now()
 	var due time.Time
@@ -48,20 +69,16 @@ func saveTaskSchedule(ctx context.Context, w http.ResponseWriter, d *database, a
 	}
 	if !due.After(now) {
 		fail(w, 400, "Choose a future date or a timer of up to one year.")
-		return
-	}
-	location, err := time.LoadLocation(input.TimeZone)
-	if err != nil || input.TimeZone == "Local" {
-		location = time.UTC
+		return nil
 	}
 	if input.Assignee == "" && space.threadHasRemovedAgent(input.ThreadID) {
 		fail(w, http.StatusBadRequest, "Select an active agent for the scheduled run.")
-		return
+		return nil
 	}
 	agent, member, ok := taskAssignee(d, space, input.Assignee, fallback)
 	if !ok || member != "" {
 		fail(w, 400, "Select an agent in this workspace for the scheduled run.")
-		return
+		return nil
 	}
 	task := Task{
 		ID: key(), Title: title, Brief: brief, Author: a.Name, Status: "Scheduled", Repository: strings.TrimSpace(input.Repository), UI: input.UI,
@@ -74,22 +91,22 @@ func saveTaskSchedule(ctx context.Context, w http.ResponseWriter, d *database, a
 	if input.GmailConnectionID != "" {
 		if a.ID != space.Owner || hasActiveGuestGrant(d, space.ID, input.ThreadID) {
 			fail(w, 403, "The workspace owner can schedule a private Gmail digest in Cowork web chat without guests.")
-			return
+			return nil
 		}
 		task.PrivateMemberID, task.GmailConnectionID = a.ID, input.GmailConnectionID
 		task.ThreadID, task.MemoryMemberID = "", ""
 		if !validateGmailDigest(ctx, w, d, space, agent, task) {
-			return
+			return nil
 		}
 	} else if !validateTaskAssignment(ctx, w, agent.Role, task) {
-		return
+		return nil
 	}
 	space.Tasks = append(space.Tasks, task)
 	if !saveTaskChange(w, d, "Could not save scheduled task.") {
-		return
+		return nil
 	}
 	w.Header().Set("X-Cowork-Record-Id", task.ID)
-	view(w, d, a)
+	return &task
 }
 
 func configureGmailDigest(d *database, space *Workspace, agent workspaceAgent, request *workerRequest) {
@@ -147,38 +164,47 @@ func recurrenceDays(recurrence string) int {
 	}
 }
 
+type scheduleUpdate struct {
+	ID, Action, LocalDue     string
+	Title, Brief, Recurrence *string
+}
+
 func updateSchedule(w http.ResponseWriter, r *http.Request, d *database, a Account, space *Workspace) {
-	var input struct {
-		ID, Action, Title, Brief, Recurrence, LocalDue string
-	}
+	var input scheduleUpdate
 	if !decode(w, r, &input) {
 		return
 	}
+	if applyScheduleUpdate(r.Context(), w, d, a, space, input) != nil {
+		view(w, d, a)
+	}
+}
+
+func applyScheduleUpdate(ctx context.Context, w http.ResponseWriter, d *database, a Account, space *Workspace, input scheduleUpdate) *Task {
 	for index := range space.Tasks {
 		task := &space.Tasks[index]
 		if task.ID != input.ID || !task.visibleTo(a.ID) || task.ScheduledFor == nil || task.RunRecurrence != "" {
 			continue
 		}
 		if task.Status == "Canceled" && input.Action == "cancel" {
-			view(w, d, a)
-			return
+			w.Header().Set("X-Cowork-Record-Id", task.ID)
+			return task
 		}
 		if task.Status != "Scheduled" && task.Status != "Paused" {
 			fail(w, 409, "This schedule is no longer active.")
-			return
+			return nil
 		}
 		now := time.Now()
 		switch input.Action {
 		case "pause":
 			if task.RecurrenceStart == nil {
 				fail(w, 400, "Only recurring schedules can be paused.")
-				return
+				return nil
 			}
 			task.Status = "Paused"
 		case "resume":
 			if task.RecurrenceStart == nil {
 				fail(w, 400, "Only recurring schedules can be resumed.")
-				return
+				return nil
 			}
 			if task.Status == "Paused" && !task.ScheduledFor.After(now) {
 				next := nextOccurrence(*task, now)
@@ -188,10 +214,19 @@ func updateSchedule(w http.ResponseWriter, r *http.Request, d *database, a Accou
 		case "cancel":
 			task.Status = "Canceled"
 		case "edit":
-			title, brief := strings.TrimSpace(input.Title), strings.TrimSpace(input.Brief)
-			if title == "" || len(title) > 120 || brief == "" || len(brief) > 6000 || (input.Recurrence != "" && recurrenceDays(input.Recurrence) == 0) {
+			title, brief, recurrence := task.Title, task.Brief, task.Recurrence
+			if input.Title != nil {
+				title = strings.TrimSpace(*input.Title)
+			}
+			if input.Brief != nil {
+				brief = strings.TrimSpace(*input.Brief)
+			}
+			if input.Recurrence != nil {
+				recurrence = *input.Recurrence
+			}
+			if title == "" || len(title) > 120 || brief == "" || len(brief) > 6000 || (recurrence != "" && recurrenceDays(recurrence) == 0) {
 				fail(w, 400, "Enter a title, a task brief, and a valid frequency.")
-				return
+				return nil
 			}
 			updated := *task
 			if input.LocalDue != "" {
@@ -199,24 +234,24 @@ func updateSchedule(w http.ResponseWriter, r *http.Request, d *database, a Accou
 				location, err := time.LoadLocation(task.ScheduledTimeZone)
 				if err != nil {
 					fail(w, 400, "This schedule has an invalid time zone.")
-					return
+					return nil
 				}
 				due, err := time.ParseInLocation(localFormat, input.LocalDue, location)
 				if err != nil || due.Format(localFormat) != input.LocalDue || !due.After(now) {
 					fail(w, 400, "Choose a valid future date and time in the schedule’s time zone.")
-					return
+					return nil
 				}
 				due = due.UTC()
 				updated.ScheduledFor = &due
 			}
-			if input.Recurrence == "" {
+			if recurrence == "" {
 				updated.RecurrenceStart = nil
-			} else if input.LocalDue != "" || task.Recurrence != input.Recurrence {
+			} else if input.LocalDue != "" || task.Recurrence != recurrence {
 				updated.RecurrenceStart = updated.ScheduledFor
 			}
-			updated.Title, updated.Brief, updated.Recurrence = title, brief, input.Recurrence
-			if task.GmailConnectionID == "" && (title != task.Title || brief != task.Brief) && !validateTaskAssignment(r.Context(), w, assignedTaskRole(space, updated), updated) {
-				return
+			updated.Title, updated.Brief, updated.Recurrence = title, brief, recurrence
+			if task.GmailConnectionID == "" && (title != task.Title || brief != task.Brief) && !validateTaskAssignment(ctx, w, assignedTaskRole(space, updated), updated) {
+				return nil
 			}
 			if task.GmailConnectionID == "" {
 				updated.MemoryMemberID = a.ID
@@ -224,15 +259,16 @@ func updateSchedule(w http.ResponseWriter, r *http.Request, d *database, a Accou
 			*task = updated
 		default:
 			fail(w, 400, "Choose a schedule action.")
-			return
+			return nil
 		}
 		if !saveTaskChange(w, d, "Could not save schedule changes.") {
-			return
+			return nil
 		}
-		view(w, d, a)
-		return
+		w.Header().Set("X-Cowork-Record-Id", task.ID)
+		return task
 	}
 	fail(w, 404, "Schedule not found.")
+	return nil
 }
 
 // Use calendar dates in the schedule's time zone so offsets can change without drifting the scheduled hour.

@@ -4,7 +4,7 @@ import { taskStatuses } from '../../task-status.ts';
 import { taskPreviewUrl } from '../task-preview.ts';
 
 type RecordResult = { id: string; status?: string; due?: string; error?: string; previewUrl?: string };
-export type WorkspaceWrite = (route: 'task' | 'task/schedule' | 'task/update' | 'reminder', data: Record<string, unknown>) => Promise<RecordResult>;
+export type WorkspaceWrite = (route: 'task' | 'task/schedule' | 'task/schedule/update' | 'task/update' | 'reminder', data: Record<string, unknown>) => Promise<RecordResult>;
 type TaskMatch = { ID: string; Title: string; Status: string; Author: string; PreviewURL?: string };
 export type WorkspaceFindTasks = (query: string) => Promise<{ tasks?: TaskMatch[]; more?: boolean; error?: string }>;
 
@@ -24,6 +24,8 @@ const scheduledDate = z.object({
   due: z.iso.datetime({ offset: true }).describe('First future run as an RFC 3339 timestamp with the requested local UTC offset'),
   recurrence: z.enum(['daily', 'weekly']).optional().describe('Omit for a one-time run. Weekly repeats on the weekday of the first run.'),
 });
+export const gmailDigestScheduleInstructions = 'For an explicitly requested scheduled email digest, use list_connections and scheduleGmailDigest for unread Gmail. Choose the only matching Gmail account with both gmail_search and gmail_read if there is one. Ask only for missing or ambiguous schedule details or account selection. When the details are available, save the schedule in this turn without asking for confirmation. Use the participant’s explicitly requested time zone ahead of their profile or conversation time zone. Interpret Eastern time as America/New_York. Read no emails during setup. The digest appears privately in Cowork Tasks.';
+export const gmailDigestScheduleUnavailable = 'For a scheduled email digest, explain the specific setup requirement. Keep the digest private. Do not use a generic task or reminder to replace it.';
 
 export const findTasks = createTool({
   id: 'findTasks',
@@ -103,7 +105,7 @@ export const createReminder = createTool({
 
 export const scheduleTask = createTool({
   id: 'scheduleTask',
-  description: 'Schedule work once, daily, or weekly. For Developer implementation, identify any UI changes and the repository if supplied. Use scheduleGmailDigest for an explicitly requested future digest of unread Gmail when that tool is available.',
+  description: 'Schedule work once, daily, or weekly. For Developer implementation, identify any UI changes and the repository if supplied. Private email digests require scheduleGmailDigest.',
   inputSchema: z.object({
     title: z.string().trim().min(1).max(120),
     brief: z.string().trim().min(1).max(6000).describe('The full task and any user-provided material needed to perform it later'),
@@ -128,20 +130,45 @@ export const scheduleTask = createTool({
   },
 });
 
+export const manageSchedule = createTool({
+  id: 'manageSchedule',
+  description: 'Edit, pause, resume, or cancel an existing Cowork schedule on explicit request. Use findTasks to identify the unique schedule first. Keep schedule fields the participant does not ask to change.',
+  inputSchema: z.object({
+    id: z.string().min(1).describe('The schedule ID returned by findTasks'),
+    action: z.enum(['pause', 'resume', 'cancel', 'edit']),
+    title: z.string().trim().min(1).max(120).optional(),
+    brief: z.string().trim().min(1).max(6000).optional(),
+    recurrence: z.enum(['once', 'daily', 'weekly']).optional(),
+    localDue: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/).optional()
+      .describe('New next run as YYYY-MM-DDTHH:mm in the existing schedule time zone'),
+  }),
+  outputSchema: outcome,
+  execute: async ({ id, action, title, brief, recurrence, localDue }, context) => {
+    const write = context?.requestContext?.get('workspaceWrite');
+    if (typeof write !== 'function') return boardUnavailable;
+    return (write as WorkspaceWrite)('task/schedule/update', {
+      ID: id, Action: action, Title: title, Brief: brief, Recurrence: recurrence === 'once' ? '' : recurrence, LocalDue: localDue,
+    });
+  },
+});
+
 export const scheduleGmailDigest = createTool({
   id: 'scheduleGmailDigest',
   description: 'Schedule a private digest of unread Gmail inbox messages once, daily, or weekly. Use only when the participant explicitly requests the schedule. Get the Gmail connection ID from list_connections. Ask which account to use if more than one Gmail account matches.',
-  inputSchema: scheduledDate.extend({
+  inputSchema: z.object({
     connectionId: z.string().min(1).max(80).describe('Gmail connection ID selected from list_connections'),
-    timeZone: scheduleTimeZone,
+    localDue: z.iso.datetime({ local: true, precision: -1 }).regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/)
+      .describe('First future run in the requested time zone as YYYY-MM-DDTHH:mm, without a UTC offset or Z. Preserve the requested local clock time.'),
+    timeZone: scheduleTimeZone.unwrap().describe('IANA time zone for the requested clock time. Use America/New_York for Eastern time.'),
+    recurrence: scheduledDate.shape.recurrence,
   }),
   outputSchema: outcome,
-  execute: async ({ connectionId, due, recurrence, timeZone }, context) => {
+  execute: async ({ connectionId, localDue, recurrence, timeZone }, context) => {
     const write = context?.requestContext?.get('workspaceWrite');
     if (typeof write !== 'function') return unavailable;
     return (write as WorkspaceWrite)('task/schedule', {
       Title: 'Unread Gmail digest', Brief: 'Summarize unread inbox messages, highlight actions, and flag any deadlines.',
-      GmailConnectionID: connectionId, Due: due, Recurrence: recurrence, ...(timeZone && { TimeZone: timeZone }),
+      GmailConnectionID: connectionId, LocalDue: localDue, Recurrence: recurrence, TimeZone: timeZone,
     });
   },
 });

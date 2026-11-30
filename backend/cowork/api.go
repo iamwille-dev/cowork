@@ -233,6 +233,7 @@ type workerRequest struct {
 	AgentConnectionIDs       *[]string         `json:",omitempty"`
 	AgentConnectionPaused    bool              `json:",omitempty"`
 	CanScheduleGmailDigest   bool              `json:",omitempty"`
+	GmailDigestBlocker       string            `json:",omitempty"`
 	UseWorkspaceMemory       bool              `json:",omitempty"`
 	DriveGrant               string            `json:",omitempty"`
 	WorkspaceID              string            `json:",omitempty"`

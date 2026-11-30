@@ -15,6 +15,7 @@ import (
 type channelActor struct {
 	WorkspaceID, Channel, Agent, Installation, Conversation, ThreadID, SenderID, Author string
 	AgentInstance                                                                       *string `json:",omitempty"`
+	VerifiedSlackEmail                                                                  string  `json:",omitempty"`
 }
 
 func (actor channelActor) account() Account {
@@ -147,8 +148,38 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, http.StatusOK, map[string]string{"agentID": activeAgent.ID})
 	case "/internal/channel-tools/slack-message":
 		recordSlackTurn(w, d, space, input.channelActor, input.Data)
+	case "/internal/channel-tools/memory":
+		member, verified := slackDMMember(d, space, input.channelActor)
+		if !verified {
+			fail(w, http.StatusForbidden, "Private memory requires a verified Cowork member in a direct message.")
+			return
+		}
+		var data struct {
+			Revision string
+			Items    *[]string
+		}
+		if json.Unmarshal(input.Data, &data) != nil || data.Items == nil {
+			fail(w, http.StatusBadRequest, "Provide the updated memory list.")
+			return
+		}
+		items, err := normalizeAgentMemory(*data.Items)
+		if err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := space.replaceAgentMemory(member.ID, activeAgent.ID, data.Revision, items); err != nil {
+			fail(w, http.StatusConflict, "Agent memory changed. Ask again to update the latest version.")
+			return
+		}
+		if saveTaskChange(w, d, "Could not save agent memory.") {
+			jsonReply(w, http.StatusOK, map[string]bool{"saved": true})
+		}
 	case "/internal/channel-tools/context":
 		context := workerRequest{Role: role, WorkspaceID: space.ID, AgentConnectionPaused: !space.AgentConnectionEnabled && d.AgentConnectionKeys[space.ID] != ""}
+		if input.Channel == "slack" {
+			_, context.GmailDigestBlocker = slackGmailDigestOwner(d, space, input.channelActor)
+			context.CanScheduleGmailDigest = context.GmailDigestBlocker == "" && space.AgentConnectionEnabled
+		}
 		if activeAgent.ID != "" {
 			context.AgentName = activeAgent.Name
 			ids := append([]string{}, activeAgent.ConnectionIDs...)
@@ -177,7 +208,17 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 			fail(w, 500, "Could not unlock repository access.")
 			return
 		}
-		jsonReply(w, 200, context)
+		result := struct {
+			workerRequest
+			PrivateMemory *agentMemory `json:",omitempty"`
+		}{workerRequest: context}
+		if member, verified := slackDMMember(d, space, input.channelActor); verified {
+			memory := space.memoryFor(member.ID, activeAgent.ID)
+			result.PrivateMemory = &memory
+			result.DriveGrant = signDriveGrant(driveGrant{WorkspaceID: space.ID, MemberID: member.ID,
+				AgentID: activeAgent.ID, PrivateChannel: true, Expires: time.Now().Add(3 * time.Minute).Unix()})
+		}
+		jsonReply(w, 200, result)
 	case "/internal/channel-tools/reminder":
 		var data struct {
 			Text string
@@ -201,7 +242,11 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "Invalid task search.")
 			return
 		}
-		replyBoardTaskMatches(w, space, "", data.Query)
+		memberID := ""
+		if owner, blocker := slackGmailDigestOwner(d, space, input.channelActor); blocker == "" {
+			memberID = owner.ID
+		}
+		replyBoardTaskMatches(w, space, memberID, data.Query)
 	case "/internal/channel-tools/task/update":
 		var data taskUpdate
 		if json.Unmarshal(input.Data, &data) != nil {
@@ -210,20 +255,48 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 		}
 		data.Assignee = nil
 		saveBoardTaskUpdate(r.Context(), w, d, input.channelActor.account(), space, data)
+	case "/internal/channel-tools/task/schedule/update":
+		var data scheduleUpdate
+		if json.Unmarshal(input.Data, &data) != nil {
+			fail(w, 400, "Invalid task schedule update.")
+			return
+		}
+		account := input.channelActor.account()
+		if owner, blocker := slackGmailDigestOwner(d, space, input.channelActor); blocker == "" {
+			account = owner
+		}
+		if task := applyScheduleUpdate(r.Context(), w, d, account, space, data); task != nil {
+			jsonReply(w, http.StatusOK, map[string]string{"ID": task.ID, "Title": task.Title, "Status": task.Status})
+		}
 	case "/internal/channel-tools/task/schedule":
 		var data taskSchedule
 		if json.Unmarshal(input.Data, &data) != nil {
 			fail(w, 400, "Invalid task schedule.")
 			return
 		}
+		data.Assignee = ""
+		activeAgent.Role = role
 		if data.GmailConnectionID != "" {
-			fail(w, 403, "Schedule a private Gmail digest in Cowork web chat.")
+			owner, blocker := slackGmailDigestOwner(d, space, input.channelActor)
+			if blocker != "" {
+				fail(w, http.StatusForbidden, blocker)
+				return
+			}
+			data.ThreadID, data.Repository, data.UI = "", "", false
+			task := saveTaskSchedule(r.Context(), w, d, owner, space, data, activeAgent)
+			if task != nil {
+				jsonReply(w, http.StatusOK, map[string]any{
+					"ID": task.ID, "Title": task.Title, "Status": task.Status, "ScheduledFor": task.ScheduledFor,
+					"ScheduledTimeZone": task.ScheduledTimeZone, "Recurrence": task.Recurrence,
+				})
+			}
 			return
 		}
 		data.ThreadID = input.channelActor.boundThreadID(space)
-		data.Assignee = ""
-		activeAgent.Role = role
-		saveTaskSchedule(r.Context(), w, d, input.channelActor.account(), space, data, activeAgent)
+		account := input.channelActor.account()
+		if saveTaskSchedule(r.Context(), w, d, account, space, data, activeAgent) != nil {
+			view(w, d, account)
+		}
 	case "/internal/channel-tools/task":
 		var data struct {
 			Title, Brief, Repository string

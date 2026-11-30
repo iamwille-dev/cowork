@@ -155,6 +155,10 @@ Slack and Telegram inherit the agent’s existing Agent Connections grants from 
 
 Ask an agent in either channel to save a reminder with a due date and time. The reminder appears on the Cowork Reminders page. Slack supplies the requester’s time zone when available.
 
+In Cowork web chat, Slack, and Telegram, an agent can edit, pause, resume, or cancel an existing task schedule by name. To manage a private Gmail schedule from Slack, use the same verified owner DM as for scheduling it.
+
+In a Slack DM, Cowork members with a verified Slack email that matches their Cowork account can ask the agent to find, read, or edit Workspace Drive files under their existing permissions. They can also ask the agent to remember, correct, or forget a personal preference. The notes are shared with web chat for the same Cowork account and agent. For an existing Slack installation, reconnect the agent if it lacks email permission.
+
 ## Connect a work Gmail mailbox
 
 In Agent Connections, connect the work mailbox and create a **Gmail read credential** for the agent. In Cowork, the workspace owner opens **Settings → Agent Connection**, enables the integration, pastes the named agent key, and saves. The workspace agent can search and read the mailbox from an internal Cowork conversation. Use **Remove key** to clear the saved credential and disable access. Revoke the credential in Agent Connections to invalidate it at the gateway.
@@ -189,7 +193,9 @@ Agent-assigned tasks in Planned form the work queue. Cowork checks PostgreSQL ev
 
 Ask in a signed-in conversation to run work later, for example, “In 10 minutes, draft a three-sentence launch announcement using the details above.” For recurring work, try “Every Monday at 9 am, draft a planning agenda using this brief.” Daily and weekly schedules follow the local time zone of the conversation. The Tasks page shows the next run and a separate result for each execution. Open a recurring schedule there to pause, resume, edit, or cancel it. Resuming skips occurrences missed during the pause. Canceling stops future runs and keeps past results. After downtime, a recurring schedule runs once to catch up and then resumes its regular schedule. The dispatcher runs in the backend with the browser closed. Scheduled runs use the assigned role and saved brief for self-contained work such as drafts and summaries.
 
-A workspace owner can ask in Cowork web chat, “Every morning at 8 in America/Regina, summarize my unread Gmail.” The conversation must have no guests and the agent must have access to the selected Gmail connection. Each run checks that grant, reads up to 10 unread inbox messages, and saves the digest and notes in **Tasks**, visible only to the person who scheduled it. The schedule uses read-only Gmail access.
+A workspace owner can ask in Cowork web chat or a DM with a Slack agent, “Get me a daily digest of my emails at 7 a.m. Eastern.” The agent needs read access to the selected Gmail connection. Web conversations must be guest-free, and Slack DMs require a verified Slack email matching the owner’s Cowork email. If an existing Slack installation lacks email access, reconnect the agent under **Settings → Messaging channels**. For manually managed Slack apps, update the manifest with the `users:read.email` scope before reconnecting.
+
+Each run checks the Gmail grant, reads up to 10 unread inbox messages, and saves the digest and notes privately in **Tasks**. A recurring schedule follows the requested time zone through daylight saving changes.
 
 ## Invite a guest to a conversation
 

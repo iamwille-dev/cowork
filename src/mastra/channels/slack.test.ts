@@ -27,6 +27,9 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
   }>();
   let rotations = 0;
   let reminderWrites = 0;
+  let digestWrites = 0;
+  const localDigestDue = '2099-07-01T07:00';
+  const digestDue = '2099-07-01T11:00:00Z';
   const due = new Date(Date.now() + 3_600_000).toISOString();
   const taskList = "Here's what's on the board:\n\n1. **Build Next.js kids book fair landing page** — Failed\n2. **Get Mails** — Assigned";
   const fencedTaskList = '```vbnet\n' + taskList + '\n```';
@@ -112,10 +115,14 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       case '/api/apps.manifest.export':
         assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer configuration-access');
         return Response.json({ ok: true, manifest: { features: { bot_user: { display_name: 'Existing bot', always_online: false } },
-          settings: { event_subscriptions: { bot_events: ['app_mention'] } } } });
+          settings: { event_subscriptions: { bot_events: ['app_mention'] } }, oauth_config: { scopes: { bot: ['users:read'] } } } });
       case '/api/apps.manifest.update': {
         const args = init?.body as URLSearchParams;
         const manifest = JSON.parse(args.get('manifest')!);
+        if (manifest.features.bot_user.always_online === false) {
+          assert.deepEqual(manifest.oauth_config.scopes.bot, ['users:read', 'users:read.email']);
+          return Response.json({ ok: true });
+        }
         assert.deepEqual(manifest.features.bot_user, { display_name: 'Existing bot', always_online: true });
         assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ['app_mention']);
         presenceUpdates.push(args.get('app_id')!);
@@ -130,7 +137,8 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       }
       case '/api/users.info':
         feedback.push({ token: new Headers(init?.headers).get('authorization'), method: 'identity', body: url.searchParams });
-        return Response.json({ ok: true, user: { team_id: team, tz: 'America/Regina' } });
+        return Response.json({ ok: true, user: { id: url.searchParams.get('user'), team_id: team, tz: 'America/Regina',
+          is_email_confirmed: true, profile: { email: 'owner@example.test' } } });
       case '/api/assistant.threads.setStatus': {
         const token = new Headers(init?.headers).get('authorization');
         const body = init?.body as URLSearchParams;
@@ -165,16 +173,27 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
           const agent = workspaceAgents.find(({ ID }) => ID === actor.AgentInstance);
           assert.ok(agent);
           assert.equal(actor.Agent, 'agent:' + agent.ID);
+          const isDM = actor.Conversation.startsWith('slack:D');
+          assert.equal(actor.VerifiedSlackEmail, isDM ? 'owner@example.test' : undefined);
           return Response.json({
             Role: agent.Role, AgentName: agent.Name + ' Updated',
             AgentConnectionWorkspace: workspace, AgentConnectionKey: 'workspace-key',
             AgentConnectionIDs: agent.ID === 'product-manager' ? ['granted-mail'] : [],
+            CanScheduleGmailDigest: isDM,
+            ...(isDM && { DriveGrant: 'private-drive-grant', PrivateMemory: { Revision: 'r1', Items: ['Prefers short replies.'] } }),
+            GmailDigestBlocker: isDM ? undefined : 'Ask in a direct message to set up Gmail digests.',
           });
         }
         return Response.json({ Role: 'Developer', AgentName: actor.Agent ? 'Ada' : 'Cowork' });
       }
       case '/internal/channel-tools/slack-message':
         return Response.json({ Sync: true });
+      case '/internal/channel-tools/memory': {
+        const actor = JSON.parse(String(init?.body));
+        assert.equal(actor.VerifiedSlackEmail, 'owner@example.test');
+        assert.deepEqual(actor.Data, { Revision: 'r1', Items: ['Prefers short replies.', 'Works in Eastern time.'] });
+        return Response.json({ saved: true });
+      }
       case '/internal/channel-tools/task/find': {
         const actor = JSON.parse(String(init?.body));
         assert.equal(actor.WorkspaceID, workspace);
@@ -189,9 +208,28 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
           headers: { 'X-Cowork-Record-Id': 'existing' },
         });
       }
+      case '/internal/channel-tools/task/schedule/update': {
+        const actor = JSON.parse(String(init?.body));
+        assert.deepEqual(actor.Data, { ID: 'schedule', Action: 'pause' });
+        return Response.json({ ID: 'schedule', Title: 'Draft', Status: 'Paused' }, {
+          headers: { 'X-Cowork-Record-Id': 'schedule' },
+        });
+      }
       case '/internal/channel-tools/task/schedule': {
         const actor = JSON.parse(String(init?.body));
         assert.equal(actor.WorkspaceID, workspace);
+        if (actor.Data.GmailConnectionID) {
+          assert.equal(actor.VerifiedSlackEmail, 'owner@example.test');
+          assert.deepEqual(actor.Data, {
+            GmailConnectionID: 'granted-mail', LocalDue: localDigestDue, Recurrence: 'daily', TimeZone: 'America/New_York',
+            Title: 'Unread Gmail digest', Brief: 'Summarize unread inbox messages, highlight actions, and flag any deadlines.',
+          });
+          digestWrites++;
+          return Response.json({ ID: 'digest', Title: 'Unread Gmail digest', Status: 'Scheduled',
+            ScheduledFor: digestDue, ScheduledTimeZone: 'America/New_York', Recurrence: 'daily' }, {
+            headers: { 'X-Cowork-Record-Id': 'digest' },
+          });
+        }
         assert.deepEqual(actor.Data, { Title: 'Draft', Brief: 'Draft the brief', DelaySeconds: 3600, TimeZone: 'America/Regina' });
         return Response.json({ workspace: { Tasks: [{ ID: 'schedule', Title: 'Draft', Status: 'Scheduled', ScheduledFor: due }] } }, {
           headers: { 'X-Cowork-Record-Id': 'schedule' },
@@ -215,10 +253,10 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
         if (method === 'initialize') {
           result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } };
         } else if (method === 'tools/list') {
-          result = { tools: [{
-            name: 'gmail_search', inputSchema: { type: 'object', properties: { connection_id: { type: 'string' } } },
+          result = { tools: ['gmail_search', 'gmail_read'].map((name) => ({
+            name, inputSchema: { type: 'object', properties: { connection_id: { type: 'string' } } },
             annotations: { readOnlyHint: true },
-          }] };
+          })) };
         } else if (method === 'tools/call' && params.name === 'list_connections') {
           result = { content: [], structuredContent: { connections: [{ id: 'granted-mail', kind: 'gmail' }, { id: 'other-mail', kind: 'gmail' }] } };
         } else if (method === 'tools/call' && params.name === 'gmail_search') {
@@ -374,6 +412,7 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       assert.ok(cookie);
       const authorization = new URL(result.authorizationUrl);
       assert.equal(authorization.searchParams.get('team'), team);
+      assert.ok(authorization.searchParams.get('scope')?.split(',').includes('users:read.email'));
       const app = created.get(authorization.searchParams.get('client_id')!)!;
       assert.equal(app.name, agent.Name);
       const state = authorization.searchParams.get('state');
@@ -405,13 +444,35 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
     t.mock.method(registered, 'stream', async (message: CreatedAgentSignal, { requestContext, system, toolsets, memory, context }: {
       requestContext: RequestContext;
       system: string;
-      toolsets: { agentConnection: Record<string, { execute?: (input: { connection_id: string }) => unknown }> };
+      toolsets: {
+        agentConnection: Record<string, { execute?: (input: { connection_id: string }) => unknown }>;
+        personalMemory?: { updateAgentMemory: ReturnType<typeof import('../agent-memory.ts').updateAgentMemory> };
+        privateSchedules?: { scheduleGmailDigest: typeof import('../tools/workspace.ts').scheduleGmailDigest };
+      };
       memory: { thread: string; resource: string };
       context?: unknown;
     }) => {
       const prompt = String(message.contents);
       modelCalls.push(agent.ID + ': ' + prompt);
       assert.equal(memory.thread, memory.resource);
+      if (prompt.includes('7am eastern')) {
+        assert.match(system, /without asking for confirmation/);
+        assert.deepEqual(requestContext.getRaw('agentMemory'), ['Prefers short replies.']);
+        assert.ok(Object.hasOwn(await registered.listTools({ requestContext }), 'searchDrive'));
+        const memoryTool = toolsets.personalMemory?.updateAgentMemory;
+        assert.ok(memoryTool?.execute);
+        await memoryTool.execute({ items: ['Prefers short replies.', 'Works in Eastern time.'] }, { requestContext });
+        assert.match(system, /Interpret Eastern time as America\/New_York/);
+        const digest = toolsets.privateSchedules?.scheduleGmailDigest;
+        assert.ok(digest?.execute);
+        assert.deepEqual(await digest.execute({
+          connectionId: 'granted-mail', localDue: localDigestDue, recurrence: 'daily', timeZone: 'America/New_York',
+        }, { requestContext }), { id: 'digest', status: 'Scheduled', due: digestDue });
+        return { text: Promise.resolve(''), fullStream: [] };
+      }
+      assert.equal(toolsets.privateSchedules, undefined);
+      assert.equal(toolsets.personalMemory, undefined);
+      assert.ok(!Object.hasOwn(await registered.listTools({ requestContext }), 'searchDrive'));
       if (prompt.includes('Who proposed')) {
         assert.equal(message.attributes?.user_id, 'USECOND');
         assert.match(system, /USECOND/);
@@ -429,7 +490,7 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
         assert.ok(mail?.execute);
         assert.deepEqual(await mail.execute({ connection_id: 'granted-mail' }), { matches: 1 });
         assert.deepEqual(await mail.execute({ connection_id: 'other-mail' }), { error: 'This tool is not enabled for the selected connection.' });
-        const { createReminder, findTasks, updateTask, scheduleTask } = await registered.listTools({ requestContext });
+        const { createReminder, findTasks, updateTask, scheduleTask, manageSchedule } = await registered.listTools({ requestContext });
         assert.ok(createReminder.execute);
         for (let attempt = 0; attempt < 2; attempt++) {
           assert.deepEqual(await createReminder.execute({ text: 'Review the brief', due }, { requestContext }), { id: 'saved-reminder', due });
@@ -443,6 +504,10 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
         });
         assert.deepEqual(await scheduleTask.execute({ title: 'Draft', brief: 'Draft the brief', when: { delaySeconds: 3600 } }, { requestContext }), {
           id: 'schedule', status: 'Scheduled', due,
+        });
+        assert.ok(manageSchedule.execute);
+        assert.deepEqual(await manageSchedule.execute({ id: 'schedule', action: 'pause' }, { requestContext }), {
+          id: 'schedule', status: 'Paused',
         });
       } else {
         assert.equal(toolsets.agentConnection.gmail_search, undefined);
@@ -473,11 +538,21 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       const response = customPosts.get('Bearer ' + pending.app.token);
       assert.equal(response?.get('thread_ts'), initialMessage.event.ts);
       assert.equal(response?.get('markdown_text'), 'The first participant proposed it.');
+      const digestDM = { ...dm, api_app_id: pending.app.app, event_id: 'EDIGESTDM',
+        authorizations: [{ team_id: team, user_id: pending.app.bot, is_bot: true }],
+        event: { ...dm.event, channel: 'DDIGEST', ts: '1700000000.000005',
+          text: 'Get me a daily digest of my emails every morning at 7am eastern time. Remember that I work in Eastern time.' },
+      };
+      assert.equal((await send(pending.app.webhook, digestDM, pending.app.secret)).status, 200);
+      await Promise.all(turns);
+      assert.match(customPosts.get('Bearer ' + pending.app.token)?.get('markdown_text') ?? '',
+        /Unread Gmail digest.*Repeats daily.*7:00.*America\/New_York.*visible only to you[\s\S]*Agent memory updated/);
     }
   }
   assert.equal(rotations, 1);
   assert.equal(created.size, 2);
   assert.equal(reminderWrites, 1);
+  assert.equal(digestWrites, 1);
   assert.equal(mailCalls, 1);
   assert.deepEqual(presenceUpdates.sort(), ['AATLAS', 'ANOVA']);
 });

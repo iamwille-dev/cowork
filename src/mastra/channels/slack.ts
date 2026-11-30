@@ -28,7 +28,8 @@ const cookieName = 'cowork_slack_state';
 const oauthLifetime = 15 * 60;
 const slackFormat = new SlackFormatConverter();
 const slackMarkdownLimit = 12_000;
-const scopes = 'app_mentions:read,chat:write,chat:write.customize,channels:history,channels:read,groups:history,groups:read,im:history,im:read,mpim:history,mpim:read,users:read';
+const slackEmailScope = 'users:read.email';
+const scopes = 'app_mentions:read,chat:write,chat:write.customize,channels:history,channels:read,groups:history,groups:read,im:history,im:read,mpim:history,mpim:read,users:read,' + slackEmailScope;
 
 type OAuthResult = {
   access_token?: string; token_type?: string; bot_user_id?: string;
@@ -461,14 +462,28 @@ async function configurationToken(workspace: string, refreshInput: string) {
 }
 
 async function provisionSlackApp(workspace: string, agent: SlackAgentKey, name: string, origin: string, refresh: string, existing?: ManagedApp): Promise<ManagedApp> {
-  if (existing && existing.name === name) return existing;
   if (Array.from(name).length > 35) throw new SlackSetupError('Slack app names can be up to 35 characters. Shorten this agent’s name in Cowork and try again.');
   const { team, token } = await configurationToken(workspace, refresh);
+  if (existing?.name === name) {
+    const exported = await slackApi<{ manifest?: { oauth_config?: { scopes?: { bot?: string[] } } } }>(
+      'apps.manifest.export', { app_id: existing.appId }, token,
+    );
+    const botScopes = exported.manifest?.oauth_config?.scopes?.bot;
+    if (!exported.ok || !exported.manifest || !botScopes) {
+      throw new SlackSetupError('Slack could not load this app’s permissions. Check the Slack configuration token.');
+    }
+    if (!botScopes.includes(slackEmailScope)) {
+      botScopes.push(slackEmailScope);
+      const result = await slackApi('apps.manifest.update', { app_id: existing.appId, manifest: JSON.stringify(exported.manifest) }, token);
+      if (!result.ok) throw new SlackSetupError('Slack could not update this app’s permissions. Check the Slack configuration token.');
+    }
+    return existing;
+  }
   const id = existing?.id ?? randomBytes(24).toString('hex');
   const manifest = agentManifest(name, origin, id);
   if (existing) {
     const result = await slackApi('apps.manifest.update', { app_id: existing.appId, manifest }, token);
-    if (!result.ok) throw new SlackSetupError('Slack could not update this app’s name. Check the agent name and the Slack configuration token.');
+    if (!result.ok) throw new SlackSetupError('Slack could not update this app. Check the agent name and the Slack configuration token.');
     await slackDatabase().execute({ sql: 'UPDATE cowork_slack_managed_apps SET name = ? WHERE id = ?', args: [name, id] });
     return { ...existing, name };
   }
@@ -564,7 +579,7 @@ function registerManagedSlack(app: Hono, mastra: Mastra, liveModel: boolean, ori
         appId: settings.appId, name: settings.name, needsVerification: !settings.verified,
       });
       const { rows } = await db.execute({ sql: 'SELECT 1 FROM cowork_slack_configuration WHERE workspace = ?', args: [workspace.id] });
-      return c.json({ available: liveModel, status: 'disconnected', needsToken: !rows.length && settings?.name !== agent.Name });
+      return c.json({ available: liveModel, status: 'disconnected', needsToken: !rows.length });
     }
     if (!workspace.owner) return c.json({ error: 'Workspace administrator access required.' }, 403);
     if (c.req.header('content-type')?.split(';', 1)[0] !== 'application/json') return c.json({ error: 'Invalid request.' }, 415);
@@ -795,7 +810,11 @@ async function handleSlackMessage(
     }
     // Slack Connect and external guests cannot use the linked workspace's tools.
     const identity = await userResponse?.json().catch(() => undefined) as {
-      ok?: boolean; user?: { team_id?: string; team?: string; tz?: string; is_stranger?: boolean; is_external?: boolean; suspended?: boolean; is_bot?: boolean; is_restricted?: boolean; is_ultra_restricted?: boolean; deleted?: boolean };
+      ok?: boolean; user?: {
+        id?: string; team_id?: string; team?: string; tz?: string; is_stranger?: boolean; is_external?: boolean;
+        suspended?: boolean; is_bot?: boolean; is_restricted?: boolean; is_ultra_restricted?: boolean; deleted?: boolean;
+        is_email_confirmed?: boolean; profile?: { email?: string };
+      };
     } | undefined;
     const user = identity?.user;
     if (!identity?.ok || !user || (user.team_id ?? user.team) !== team || user.is_stranger ||
@@ -819,6 +838,9 @@ async function handleSlackMessage(
             (!agentId || await channelAgentInstance(actor) === actor.AgentInstance)) await thread.post(slackReply(markdown));
       }
       return;
+    }
+    if (thread.isDM && user.id === actor.SenderID && user.is_email_confirmed === true && typeof user.profile?.email === 'string') {
+      actor.VerifiedSlackEmail = user.profile.email;
     }
     let mirrored: Awaited<ReturnType<typeof saveSlackMessage>> | undefined;
     if (agentId && channel.startsWith('C') && threadTs) {
