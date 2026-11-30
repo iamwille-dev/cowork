@@ -29,6 +29,7 @@ type Reminder = { ID: string; Text: string; Due: string; Author: string; Done: b
 type WorkspaceData = {
   name: string;
   admin: boolean;
+  defaultAgentId: string;
   agentConnectionHasKey?: boolean;
   agentMemories?: Record<string, AgentMemory>;
   managedConnections?: boolean;
@@ -372,7 +373,8 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
   return <WorkspaceShell
     page={shellPages[view]} invitationCount={invitations.length} theme={theme} toggleTheme={toggleTheme}
     canManageSettings={Boolean(state?.admin)}
-    account={state ? { name: state.name, initials: initials(state.name), role: state.workspace.Role } : undefined}
+    account={state ? { name: state.name, initials: initials(state.name) } : undefined}
+    agents={workspaceAgents} defaultAgentId={state?.defaultAgentId}
     navigate={(page) => router.push('/' + shellRoutes[page])}
     signOut={() => void run(signOut)}
     search={(query) => {

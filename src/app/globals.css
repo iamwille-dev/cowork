@@ -708,7 +708,6 @@ main[data-view="chat-list"] #chat { max-width: 1200px; }
 .section-icon svg { width: 15px; height: 15px; }
 
 .shell-agent-card { padding: 9px 11px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
-.shell-agent-card .shell-agent { margin-top: 3px; }
 .shell-nav-item[aria-current] .status { color: inherit; background: color-mix(in srgb, currentColor 16%, transparent); }
 .shell-nav-item .status::before { display: none; }
 .shell-notification-dot { background: var(--warning); box-shadow: 0 0 0 2px var(--surface); }

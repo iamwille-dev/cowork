@@ -246,4 +246,17 @@ func TestRemoveWorkspaceAgent(t *testing.T) {
 		space.Tasks[2].Status != "Canceled" || space.Tasks[3].Status != "Canceled" || space.Tasks[4].Status != "Scheduled" {
 		t.Fatalf("unexpected task history or schedule statuses: %#v", space.Tasks)
 	}
+
+	response := request(http.MethodPost, "thread", "cowork_session", "member", `{}`, http.StatusOK)
+	var result struct {
+		DefaultAgentID string    `json:"defaultAgentId"`
+		Workspace      Workspace `json:"workspace"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	threads := result.Workspace.Threads
+	if result.DefaultAgentID != "sales-lead" || len(threads) != 4 || threads[3].AgentID != result.DefaultAgentID {
+		t.Fatalf("workspace default and new conversation disagree: default %q, threads %#v", result.DefaultAgentID, threads)
+	}
 }

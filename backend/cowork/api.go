@@ -181,7 +181,8 @@ func view(w http.ResponseWriter, d *database, a Account) {
 	if !isOwner {
 		space.Invite = ""
 	}
-	jsonReply(w, 200, map[string]any{"name": a.Name, "admin": admin, "workspace": space, "members": members, "directory": directory, "viewerId": a.ID, "threadInvitations": invitations, "teamInvites": invites, "agentMemories": agentMemories, "actionApprovals": approvals, "gitTokenStatus": gitTokenStatus(d.GitTokens[space.ID]), "telegramBot": d.TelegramBots[space.ID].Username, "telegramAgents": telegramAgentSettings(d, space.ID), "agentConnectionHasKey": admin && d.AgentConnectionKeys[space.ID] != "", "managedConnections": clerkEnabled() && os.Getenv("AGENT_CONNECTIONS_ENABLED") == "1"})
+	defaultAgent, _ := space.agent("")
+	jsonReply(w, 200, map[string]any{"name": a.Name, "admin": admin, "workspace": space, "defaultAgentId": defaultAgent.ID, "members": members, "directory": directory, "viewerId": a.ID, "threadInvitations": invitations, "teamInvites": invites, "agentMemories": agentMemories, "actionApprovals": approvals, "gitTokenStatus": gitTokenStatus(d.GitTokens[space.ID]), "telegramBot": d.TelegramBots[space.ID].Username, "telegramAgents": telegramAgentSettings(d, space.ID), "agentConnectionHasKey": admin && d.AgentConnectionKeys[space.ID] != "", "managedConnections": clerkEnabled() && os.Getenv("AGENT_CONNECTIONS_ENABLED") == "1"})
 }
 
 type credentials struct{ Name, Email, Password, Role, Invite string }

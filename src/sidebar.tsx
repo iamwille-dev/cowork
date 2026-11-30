@@ -8,6 +8,7 @@ import {
   Bars3Icon, BellIcon, CalendarIcon, ChatBubbleLeftRightIcon, Cog6ToothIcon, CircleStackIcon, FolderIcon, MoonIcon, SparklesIcon, SunIcon, XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { ChevronDownIcon, MagnifyingGlassIcon } from '@heroicons/react/20/solid';
+import { agentCatalog, type WorkspaceAgent } from './app/lib/workspace-agents';
 
 const navigation = [
   { page: 'chat', name: 'Conversations', icon: ChatBubbleLeftRightIcon },
@@ -21,7 +22,9 @@ type ShellProps = {
   invitationCount: number;
   canManageSettings: boolean;
   theme: 'dark' | 'light';
-  account?: { name: string; initials: string; role: string };
+  account?: { name: string; initials: string };
+  agents: WorkspaceAgent[];
+  defaultAgentId?: string;
   navigate: (page: string) => void;
   toggleTheme: () => void;
   signOut: () => void;
@@ -50,7 +53,7 @@ export function WorkspaceGuestTopbar(props: ThemeControls) {
   </header>;
 }
 
-function SidebarNavigation({ account, page, invitationCount, canManageSettings, navigate }: ShellProps) {
+function SidebarNavigation({ account, agents, defaultAgentId, page, invitationCount, canManageSettings, navigate }: ShellProps) {
   return (
     <div className="shell-sidebar-content flex grow flex-col gap-y-5 overflow-y-auto px-4 pb-4">
       <div className="flex h-16 shrink-0 items-center px-1"><Brand /></div>
@@ -75,11 +78,19 @@ function SidebarNavigation({ account, page, invitationCount, canManageSettings, 
               </ul>
             </li>
             <li className="shell-agent-card">
-              <div className="shell-agent-label text-xs/6 font-semibold">Workspace agent</div>
-              <div className="shell-agent mt-2 flex items-center gap-3 text-sm/6 font-semibold">
-                <span aria-hidden="true" className="flex size-6 shrink-0 items-center justify-center rounded-lg border"><SparklesIcon className="size-4" /></span>
-                <span className="truncate">{account.role}</span>
-              </div>
+              <h2 className="shell-agent-label text-xs/6 font-semibold">Workspace agents</h2>
+              <ul role="list" className="mt-1 space-y-2" aria-label="Workspace agents">
+                {agents.map(({ ID, Name, Role }) => {
+                  const Icon = agentCatalog.find(({ role }) => role === Role)?.icon ?? SparklesIcon;
+                  return <li key={ID} className="shell-agent flex items-start gap-2 text-sm/5">
+                    <span aria-hidden="true" className="flex size-6 shrink-0 items-center justify-center rounded-lg border"><Icon className="size-4" /></span>
+                    <div className="min-w-0 pt-0.5 wrap-anywhere">
+                      <span className="font-semibold">{Name}</span>
+                      {ID === defaultAgentId && <span className="block text-xs/4 font-medium text-(--accent-text)">New chat default</span>}
+                    </div>
+                  </li>;
+                })}
+              </ul>
             </li>
             {canManageSettings && <li className="mt-auto">
               <button type="button" onClick={() => navigate('admin')} aria-current={page === 'admin' ? 'page' : undefined}
