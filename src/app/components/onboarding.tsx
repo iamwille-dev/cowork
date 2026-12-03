@@ -5,7 +5,7 @@ import { Input } from './input';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import Image from 'next/image';
 import { ArrowLeftIcon, ArrowRightIcon } from '@heroicons/react/24/outline';
-import { SlackConnectionForm, TelegramConnectionForm } from '../../settings';
+import { SlackCallbackNotice, SlackConnectionForm, TelegramConnectionForm } from '../../settings';
 import type { AgentChannel, WorkspaceAgent } from '../lib/workspace-agents';
 import { api } from './api';
 import { ManagedConnections, saveConnectionKey, type AgentGrants, type CoworkerSetupStatus } from './managed-connections';
@@ -184,6 +184,7 @@ export function WorkspaceOnboarding<T extends Setup>({ setup, busy, save, config
         ))}
       </fieldset>
       {channel === 'slack' && <div className="setup-agents">
+        <SlackCallbackNotice agents={agents.map(({ ID }) => ID)} />
         {agents.map((agent) => <SlackConnectionForm key={agent.ID} owner workspaceAgent={agent} onConnected={(value) => {
           setConnectedSlack((current) => current[agent.ID] === value ? current : { ...current, [agent.ID]: value });
         }} />)}

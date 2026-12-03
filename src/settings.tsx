@@ -125,7 +125,38 @@ type SlackConnection = {
   name?: string;
   needsToken?: boolean;
   needsVerification?: boolean;
+  setupOrigin?: string;
 };
+
+function slackOutcome(outcome: string, name = 'The agent') {
+  switch (outcome) {
+    case 'connected': return { feedback: `${name} is connected to Slack.` };
+    case 'canceled': return { error: 'Slack authorization was canceled. Select Add to Slack to try again.' };
+    case 'conflict': return { error: 'Choose the Slack workspace already linked to this Cowork workspace, or disconnect the conflicting installation.' };
+    case 'expired': return { error: 'Your Slack setup session expired. Start again in this browser from Messaging channels.' };
+    case 'permission': return { error: 'Sign in as a Cowork workspace administrator to finish connecting Slack.' };
+    case 'rejected': return { error: 'Slack did not authorize the app. Check whether your Slack workspace requires an administrator to approve app installs, then try again.' };
+    default: return { error: 'Cowork could not finish Slack setup. Start again in Messaging channels.' };
+  }
+}
+
+function clearSlackOutcome(url: URL) {
+  url.searchParams.delete('slack');
+  url.searchParams.delete('agent');
+  window.history.replaceState(window.history.state, '', url);
+}
+
+export function SlackCallbackNotice({ agents }: { agents: (string | undefined)[] }) {
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const outcome = url.searchParams.get('slack');
+    if (!outcome || (outcome !== 'unmatched' && agents.includes(url.searchParams.get('agent') ?? undefined))) return;
+    setMessage('Cowork could not finish Slack setup. Start again in Messaging channels.');
+    clearSlackOutcome(url);
+  }, [agents]);
+  return message ? <p role="alert">{message}</p> : null;
+}
 
 export function SlackConnectionForm({ owner, agent, workspaceAgent, existingOnly, onConnected }: {
   owner: boolean; agent?: ChannelAgent; workspaceAgent?: WorkspaceAgent; existingOnly?: boolean; onConnected?: (value: boolean) => void;
@@ -138,29 +169,46 @@ export function SlackConnectionForm({ owner, agent, workspaceAgent, existingOnly
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [browserOrigin, setBrowserOrigin] = useState('');
   const refreshToken = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let active = true;
     api<SlackConnection>(endpoint).then(
       (result) => { if (active) setConnection(result); },
-      (failure: Error) => { if (active) setError(failure.message); },
+      (failure: Error) => { if (active && !existingOnly) setError((current) => current || failure.message); },
     );
     return () => { active = false; };
-  }, [endpoint, loadAttempt]);
+  }, [endpoint, existingOnly, loadAttempt]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
+    setBrowserOrigin(url.origin);
     const outcome = url.searchParams.get('slack');
-    if (!outcome || (url.searchParams.get('agent') ?? undefined) !== selection) return;
-    if (outcome === 'connected') setFeedback(`${name} is connected to Slack.`);
-    if (outcome === 'canceled') setFeedback('Slack authorization was canceled. You can continue setup below.');
-    if (outcome === 'conflict') setError('Choose the Slack workspace already linked to this Cowork workspace, or disconnect the conflicting installation.');
-    if (outcome === 'retry') setError('Slack setup could not be completed. Start again below.');
-    url.searchParams.delete('slack');
-    url.searchParams.delete('agent');
-    window.history.replaceState(window.history.state, '', url);
-  }, [selection, name]);
+    if (!outcome || outcome === 'unmatched' || (url.searchParams.get('agent') ?? undefined) !== selection) return;
+    clearSlackOutcome(url);
+    const showOutcome = (value: string) => {
+      const notice = slackOutcome(value, name);
+      setFeedback(notice.feedback ?? '');
+      setError(notice.error ?? '');
+    };
+    if (outcome !== 'complete') {
+      showOutcome(outcome);
+      return;
+    }
+    if (!owner) {
+      showOutcome('permission');
+      return;
+    }
+    setBusy('connect');
+    api<{ outcome: string }>(endpoint, { action: 'complete' }, AbortSignal.timeout(20_000)).then(
+      ({ outcome: result }) => showOutcome(result),
+      (failure: Error) => setError(failure.message),
+    ).finally(() => {
+      setBusy(undefined);
+      setLoadAttempt((previous) => previous + 1);
+    });
+  }, [endpoint, name, owner, selection]);
 
   async function update(action: 'connect' | 'disconnect') {
     setBusy(action);
@@ -170,16 +218,21 @@ export function SlackConnectionForm({ owner, agent, workspaceAgent, existingOnly
       if (action === 'connect') {
         const { authorizationUrl } = await api<{ authorizationUrl: string }>(endpoint, {
           action, refreshToken: refreshToken.current?.value.trim() || undefined,
-        });
+        }, AbortSignal.timeout(35_000));
+        const oauth = URL.parse(authorizationUrl);
+        if (oauth?.origin !== 'https://slack.com' || oauth.pathname !== '/oauth/v2/authorize') {
+          throw new Error('Cowork did not receive a Slack authorization link. Try again.');
+        }
+        window.location.assign(oauth.href);
         if (refreshToken.current) refreshToken.current.value = '';
-        window.location.assign(authorizationUrl);
         return;
       }
       setConnection(await api<SlackConnection>(endpoint, { action }));
       setFeedback('Slack disconnected.');
       setLoadAttempt((previous) => previous + 1);
     } catch (failure) {
-      setError((failure as Error).message);
+      const timedOut = failure instanceof DOMException && failure.name === 'TimeoutError';
+      setError(timedOut ? 'Slack setup took too long. Try again in a moment.' : (failure as Error).message);
       setLoadAttempt((previous) => previous + 1);
     } finally {
       setBusy(undefined);
@@ -188,9 +241,13 @@ export function SlackConnectionForm({ owner, agent, workspaceAgent, existingOnly
 
   const connected = connection?.status === 'active';
   useEffect(() => { onConnected?.(connected); }, [onConnected, connected]);
-  if (existingOnly && !connected && !feedback) return null;
+  if (existingOnly && !connected && !feedback && !error) return null;
   const appName = connection?.name ?? name;
   const role = workspaceAgent?.Role ?? (agent ? channelAgents[agent].role : undefined);
+  const setupLink = connection?.setupOrigin && browserOrigin && browserOrigin !== connection.setupOrigin
+    ? new URL('/settings?section=channels', connection.setupOrigin).href
+    : undefined;
+  const canConnect = owner && connection?.available && !connected && !existingOnly;
   const slackLink = connection?.appId && connection.teamId
     ? 'https://slack.com/app_redirect?' + new URLSearchParams({ app: connection.appId, team: connection.teamId })
     : undefined;
@@ -203,22 +260,25 @@ export function SlackConnectionForm({ owner, agent, workspaceAgent, existingOnly
           ? 'Slack setup is unavailable on this deployment.'
           : owner ? `Add ${name} to Slack to chat in a DM or channel.` : 'Your workspace owner can connect Slack.'}</p>
       {feedback && <p role="status">{feedback}</p>}
-      {error && <p role="alert">{error}</p>}
       {owner && connection?.needsVerification && connection.appId && (
         <p>Verify the Events API request URL under App Manifest in <a href={`https://api.slack.com/apps/${encodeURIComponent(connection.appId)}`} target="_blank" rel="noreferrer">Slack app settings</a>.</p>
       )}
-      {owner && workspaceAgent && connection?.available && !connected && connection.needsToken && (
-        <label>Slack app configuration refresh token
-          <Input ref={refreshToken} type="password" autoComplete="off" placeholder="xoxe-…" disabled={Boolean(busy)} />
-          <small>Generate a token for your workspace under Your App Configuration Tokens. Cowork can reuse it for your other agents. <a href="https://api.slack.com/apps" target="_blank" rel="noreferrer">Open Slack app settings</a></small>
-        </label>
-      )}
+      {canConnect && (setupLink
+        ? <p><a href={setupLink}>Open Cowork on {new URL(setupLink).host} to add {name} to Slack.</a></p>
+        : <form className="stack" onSubmit={(event) => {
+          event.preventDefault();
+          if (!busy) void update('connect');
+        }}>
+          {workspaceAgent && connection.needsToken && <label>Slack app configuration refresh token
+            <Input ref={refreshToken} type="password" autoComplete="off" placeholder="xoxe-…" required disabled={Boolean(busy)} />
+            <small>Copy the Refresh Token that starts with xoxe- from Your App Configuration Tokens. Cowork can reuse it for your other agents. <a href="https://api.slack.com/apps" target="_blank" rel="noreferrer">Open Slack app settings</a></small>
+          </label>}
+          {error && <p role="alert">{error}</p>}
+          <div><Button type="submit" disabled={Boolean(busy)}>{busy === 'connect' ? 'Opening Slack…' : `Add ${name} to Slack`}</Button></div>
+        </form>)}
+      {error && (!canConnect || setupLink) && <p role="alert">{error}</p>}
       <div className="flex flex-wrap items-center gap-3">
         {slackLink && <a className={buttonClassName('primary')} data-button-variant="primary" href={slackLink}>Open Slack</a>}
-        {owner && connection?.available && !connected && !existingOnly &&
-          <Button type="button" disabled={Boolean(busy)} onClick={() => void update('connect')}>
-            {busy === 'connect' ? 'Opening Slack…' : `Add ${name} to Slack`}
-          </Button>}
         {owner && connected &&
           <Button variant="quiet" type="button" disabled={Boolean(busy)} onClick={() => void update('disconnect')}>
             {busy === 'disconnect' ? 'Disconnecting…' : `Disconnect ${name} from Slack`}
@@ -527,6 +587,7 @@ export function Settings(props: SettingsProps) {
           <>
             <SettingsIntro title="Messaging channels" description="Connect your Cowork agent to the places your team chats." />
             <SettingsGroup id="slack-settings" title="Slack" logo="slack">
+              <SlackCallbackNotice agents={[undefined, ...channelAgentIds, ...props.agents.map(({ ID }) => ID)]} />
               <div className="settings-provider-entries">
                 {props.agents.filter(({ ID }) => ID).map((agent) => <SlackConnectionForm key={agent.ID} owner={props.owner} workspaceAgent={agent} />)}
                 {channelAgentIds.map((agent) => <SlackConnectionForm key={agent} owner={props.owner} agent={agent} existingOnly />)}

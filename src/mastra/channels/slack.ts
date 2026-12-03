@@ -26,6 +26,7 @@ import { CoworkTelegramAdapter, handleTelegramAction, handleTelegramCommand, han
 const settingsPath = '/settings?section=channels';
 const callbackSuffix = '/oauth/callback';
 const cookieName = 'cowork_slack_state';
+const completionCookie = 'cowork_slack_completion';
 const oauthLifetime = 15 * 60;
 const slackFormat = new SlackFormatConverter();
 const slackMarkdownLimit = 12_000;
@@ -263,8 +264,9 @@ export function createSlackHandler(mastra: Mastra, liveModel: boolean) {
   app.onError((_error, c) => {
     console.error('Cowork Slack integration request failed.');
     const agent = channelAgentIds.find((id) => c.req.path === eventBase(id) + callbackSuffix);
+    const outcome = c.req.path.startsWith('/integrations/slack/managed/') ? 'unmatched' : 'retry';
     return c.req.path.endsWith(callbackSuffix)
-      ? c.redirect(settingsPath + (agent ? '&agent=' + agent : '') + '&slack=retry', 303)
+      ? c.redirect(settingsPath + (agent ? '&agent=' + agent : '') + '&slack=' + outcome, 303)
       : c.json({ error: 'Cowork could not complete the Slack request. Try again shortly.' }, 502);
   });
   return app.fetch;
@@ -445,7 +447,7 @@ async function configurationToken(workspace: string, refreshInput: string) {
   const result = await slackApi<{ team_id?: string; token?: string; refresh_token?: string; exp?: number }>(
     'tooling.tokens.rotate', { refresh_token: refresh },
   );
-  if (result.error === 'invalid_refresh_token') {
+  if (['invalid_refresh_token', 'invalid_auth', 'token_expired', 'token_revoked'].includes(result.error ?? '')) {
     if (!refreshInput) await db.execute({ sql: 'DELETE FROM cowork_slack_configuration WHERE workspace = ?', args: [workspace] });
     throw new SlackSetupError('The Slack configuration token expired or was revoked. Generate a fresh refresh token in Slack.');
   }
@@ -582,6 +584,19 @@ function registerManagedSlack(app: Hono, mastra: Mastra, liveModel: boolean, ori
   const cookie = (path: string) => ({ path, secure: true, httpOnly: true, sameSite: 'Lax' } as const);
   const unavailable = { available: false, status: 'disconnected' };
 
+  async function completeAuthorization(settings: ManagedApp, role: string, state: string, code: string) {
+    const pending = await slackDatabase().execute({
+      sql: 'DELETE FROM cowork_slack_agent_oauth WHERE nonce = ? AND workspace = ? AND agent = ? AND role = ? AND expires > ?',
+      args: [state, settings.workspace, settings.agent, role, Date.now()],
+    });
+    if (!pending.rowsAffected) return 'expired';
+    const result = await slackApi<OAuthResult>('oauth.v2.access', { ...oauthCredentials(settings), code, redirect_uri: settings.callbackUrl });
+    if (!result.ok || result.app_id !== settings.appId || result.is_enterprise_install || !result.team?.id ||
+        !result.access_token || result.token_type !== 'bot' || !result.bot_user_id) return 'rejected';
+    if (result.team.id !== settings.team) return 'conflict';
+    return await saveInstallation(settings.agent, settings.workspace, role, result as InstalledOAuth) ? 'connected' : 'conflict';
+  }
+
   async function appForWebhook(id: string | undefined) {
     if (!id || !/^[a-f0-9]{48}$/.test(id) || !origin) return;
     await initialize();
@@ -619,12 +634,18 @@ function registerManagedSlack(app: Hono, mastra: Mastra, liveModel: boolean, ori
         appId: settings.appId, name: settings.name, needsVerification: !settings.verified,
       });
       const { rows } = await db.execute({ sql: 'SELECT 1 FROM cowork_slack_configuration WHERE workspace = ?', args: [workspace.id] });
-      return c.json({ available: liveModel, status: 'disconnected', needsToken: !rows.length });
+      return c.json({ available: liveModel, status: 'disconnected', needsToken: !rows.length, setupOrigin: origin });
     }
     if (!workspace.owner) return c.json({ error: 'Workspace administrator access required.' }, 403);
     if (c.req.header('content-type')?.split(';', 1)[0] !== 'application/json') return c.json({ error: 'Invalid request.' }, 415);
     const input = await c.req.json<{ action?: string; refreshToken?: string } | null>().catch(() => null);
-    if (input?.action !== 'connect' && input?.action !== 'disconnect') return c.json({ error: 'Invalid Slack action.' }, 400);
+    if (input?.action !== 'connect' && input?.action !== 'disconnect' && input?.action !== 'complete') {
+      return c.json({ error: 'Invalid Slack action.' }, 400);
+    }
+    const requestOrigin = c.req.header('origin');
+    if (input.action !== 'disconnect' && requestOrigin && requestOrigin !== origin) {
+      return c.json({ error: `Open Cowork at ${new URL(origin).host} to connect this agent to Slack.` }, 409);
+    }
     const refresh = typeof input.refreshToken === 'string' ? input.refreshToken.trim() : '';
     if (refresh && !/^xoxe-[\w-]{1,1000}$/.test(refresh)) return c.json({ error: 'Enter the Slack app configuration refresh token that starts with xoxe-.' }, 400);
     if (managedChanges.has(workspace.id)) return c.json({ error: 'A Slack update is in progress. Try again shortly.' }, 409);
@@ -632,6 +653,19 @@ function registerManagedSlack(app: Hono, mastra: Mastra, liveModel: boolean, ori
     try {
       const existing = await getApp();
       const installed = await getInstallation();
+      if (input.action === 'complete') {
+        const sealed = getCookie(c, completionCookie);
+        deleteCookie(c, completionCookie, cookie(c.req.path));
+        if (!existing || !sealed) return c.json({ outcome: 'expired' });
+        let pending: { state: string; code: string };
+        try {
+          pending = JSON.parse(decrypt(sealed, 'oauth:' + existing.id));
+        } catch {
+          return c.json({ outcome: 'expired' });
+        }
+        if (installed) return c.json({ outcome: 'connected' });
+        return c.json({ outcome: await completeAuthorization(existing, agent.Role, pending.state, pending.code) });
+      }
       if (input.action === 'disconnect') {
         await db.execute({ sql: 'DELETE FROM cowork_slack_agent_oauth WHERE workspace = ? AND agent = ?', args: [workspace.id, key] });
         if (existing && installed) {
@@ -667,7 +701,10 @@ function registerManagedSlack(app: Hono, mastra: Mastra, liveModel: boolean, ori
       setCookie(c, cookieName, nonce, { ...cookie(managedPath(settings.id) + callbackSuffix), maxAge: oauthLifetime });
       return c.json({ authorizationUrl: 'https://slack.com/oauth/v2/authorize?' + query });
     } catch (error) {
-      if (error instanceof SlackSetupError) return c.json({ error: error.message }, 422);
+      if (error instanceof SlackSetupError) {
+        console.warn('Cowork Slack setup was rejected:', error.message);
+        return c.json({ error: error.message }, 422);
+      }
       throw error;
     } finally {
       managedChanges.delete(workspace.id);
@@ -677,32 +714,32 @@ function registerManagedSlack(app: Hono, mastra: Mastra, liveModel: boolean, ori
   app.get(callbackPath, async (c) => {
     c.header('Cache-Control', 'no-store');
     const settings = await appForWebhook(c.req.param('id'));
-    if (!settings) return c.redirect(settingsPath + '&slack=retry', 303);
+    if (!settings) return c.redirect(settingsPath + '&slack=unmatched', 303);
     const agentId = settings.agent.slice('agent:'.length);
     const finish = (outcome: string) => c.redirect(settingsPath + '&agent=' + encodeURIComponent(agentId) + '&slack=' + outcome, 303);
     const state = c.req.query('state');
-    if (!state || state !== getCookie(c, cookieName)) return finish('retry');
+    if (!state || state !== getCookie(c, cookieName)) return finish('expired');
     deleteCookie(c, cookieName, cookie(c.req.path));
+    if (c.req.query('error') === 'access_denied') return finish('canceled');
+    const code = c.req.query('code');
+    if (!code || code.length > 1000) return finish('rejected');
+
     const workspace = await slackWorkspace(mastra, c.req.header('cookie'));
-    if (workspace instanceof Response || !workspace.owner || workspace.id !== settings.workspace) return finish('retry');
+    if (workspace instanceof Response) {
+      if (workspace.status !== 401) return finish('retry');
+      // The cross-site return may arrive before Clerk can refresh its session JWT.
+      // Keep the code in an encrypted, API-scoped cookie and finish from the signed-in app.
+      setCookie(c, completionCookie, encrypt(JSON.stringify({ state, code }), 'oauth:' + settings.id), {
+        ...cookie('/api/slack/agents/' + encodeURIComponent(agentId)), maxAge: oauthLifetime,
+      });
+      return finish('complete');
+    }
+    if (!workspace.owner || workspace.id !== settings.workspace) return finish('permission');
     const agent = workspace.agents?.find(({ ID }) => ID === agentId);
     if (!agent || managedChanges.has(workspace.id)) return finish('retry');
     managedChanges.add(workspace.id);
     try {
-      const db = slackDatabase();
-      const pending = await db.execute({
-        sql: 'DELETE FROM cowork_slack_agent_oauth WHERE nonce = ? AND workspace = ? AND agent = ? AND role = ? AND expires > ?',
-        args: [state, workspace.id, settings.agent, agent.Role, Date.now()],
-      });
-      if (!pending.rowsAffected) return finish('retry');
-      if (c.req.query('error') === 'access_denied') return finish('canceled');
-      const code = c.req.query('code');
-      if (!code) return finish('retry');
-      const result = await slackApi<OAuthResult>('oauth.v2.access', { ...oauthCredentials(settings), code, redirect_uri: settings.callbackUrl });
-      if (!result.ok || result.app_id !== settings.appId || result.is_enterprise_install || !result.team?.id ||
-          !result.access_token || result.token_type !== 'bot' || !result.bot_user_id) return finish('retry');
-      if (result.team.id !== settings.team) return finish('conflict');
-      return finish(await saveInstallation(settings.agent, workspace.id, agent.Role, result as InstalledOAuth) ? 'connected' : 'conflict');
+      return finish(await completeAuthorization(settings, agent.Role, state, code));
     } finally {
       managedChanges.delete(workspace.id);
     }

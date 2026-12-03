@@ -26,6 +26,7 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
     app: string; bot: string; token: string; secret: string; name: string; webhook: string; callback: string;
   }>();
   let rotations = 0;
+  let exchanges = 0;
   let reminderWrites = 0;
   let digestWrites = 0;
   const localDigestDue = '2099-07-01T07:00';
@@ -97,6 +98,9 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
     const url = new URL(input);
     switch (url.pathname) {
       case '/api/slack-context':
+        if (new Headers(init?.headers).get('cookie')?.includes('expired-session=1')) {
+          return Response.json({ error: 'Sign in to continue.' }, { status: 401 });
+        }
         return Response.json({ id: workspace, role: 'Developer', owner: true, agents: workspaceAgents });
       case '/api/tooling.tokens.rotate':
         rotations++;
@@ -137,6 +141,7 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
         return Response.json({ ok: true });
       }
       case '/api/oauth.v2.access': {
+        exchanges++;
         const input = init?.body as URLSearchParams;
         const client = input.get('client_id')!;
         const { app, bot, token } = created.get(client) ?? installs[client as keyof typeof installs];
@@ -440,6 +445,13 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
     const endpoint = '/api/slack/agents/' + agent.ID;
     const initial = await (await handler(request(endpoint))).json();
     assert.equal(initial.needsToken, index === 0, JSON.stringify(initial));
+    assert.equal(initial.setupOrigin, 'https://cowork.example');
+    const wrongOrigin = await handler(request(endpoint, {
+      method: 'POST', body: JSON.stringify({ action: 'connect' }),
+      headers: { 'Content-Type': 'application/json', Origin: 'https://other.example' },
+    }));
+    assert.equal(wrongOrigin.status, 409);
+    assert.match((await wrongOrigin.json()).error, /Open Cowork at cowork.example/);
     const start = async (refreshToken?: string) => {
       const started = await handler(request(endpoint, {
         method: 'POST', body: JSON.stringify({ action: 'connect', refreshToken }), headers: { 'Content-Type': 'application/json' },
@@ -454,8 +466,8 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       const app = created.get(authorization.searchParams.get('client_id')!)!;
       assert.equal(app.name, agent.Name);
       const state = authorization.searchParams.get('state');
-      return { app, callback: (code: string) => handler(request(app.callback + '?code=' + code + '&state=' + state, {
-        headers: { Cookie: cookie },
+      return { app, callback: (code: string, expired = false) => handler(request(app.callback + '?code=' + code + '&state=' + state, {
+        headers: { Cookie: cookie + (expired ? '; expired-session=1' : '') },
       })) };
     };
     let pending = await start(index === 0 ? 'xoxe-1-test' : undefined);
@@ -467,8 +479,27 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
     }
     assert.equal((await send(pending.app.webhook, challenge, installs.ada.secret)).status, 401);
     assert.equal(await (await send(pending.app.webhook, challenge, pending.app.secret)).text(), challenge.challenge);
-    const callback = await pending.callback('test');
-    assert.match(callback.headers.get('Location') ?? '', /slack=connected/);
+    const beforeCallback = exchanges;
+    const callback = await pending.callback('test', index === 1);
+    assert.match(callback.headers.get('Location') ?? '', index ? /slack=complete/ : /slack=connected/);
+    if (index === 1) {
+      assert.equal(exchanges, beforeCallback);
+      const completion = callback.headers.getSetCookie().find(value => value.startsWith('cowork_slack_completion='));
+      assert.ok(completion);
+      assert.match(completion, new RegExp(`Path=${endpoint};`));
+      assert.match(completion, /HttpOnly/);
+      assert.match(completion, /Secure/);
+      assert.ok(!callback.headers.get('Location')?.includes('code='));
+      const complete = () => handler(request(endpoint, {
+        method: 'POST', body: JSON.stringify({ action: 'complete' }),
+        headers: { 'Content-Type': 'application/json', Origin: 'https://cowork.example', Cookie: completion.split(';')[0] },
+      }));
+      assert.deepEqual(await (await complete()).json(), { outcome: 'connected' });
+      assert.deepEqual(await (await complete()).json(), { outcome: 'connected' });
+      const missing = await handler(request('/integrations/slack/managed/' + 'f'.repeat(48) + '/oauth/callback'));
+      assert.match(missing.headers.get('Location') ?? '', /slack=unmatched/);
+    }
+    assert.equal(exchanges, beforeCallback + 1);
     const status = await (await handler(request(endpoint))).json();
     assert.equal(status.name, agent.Name);
     assert.equal(status.appId, pending.app.app);
