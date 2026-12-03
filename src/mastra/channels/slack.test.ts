@@ -324,7 +324,9 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
   const modelCalls: string[] = [];
   t.mock.method(developer, 'stream', async (message: CreatedAgentSignal, { requestContext }: { requestContext: RequestContext }) => {
     const tools = await developer.listTools({ requestContext });
-    assert.deepEqual(Object.keys(tools), Object.keys(workspaceTools));
+    assert.deepEqual(Object.keys(tools), [
+      ...Object.keys(workspaceTools), 'scheduleAction', 'listScheduledActions', 'manageScheduledAction',
+    ]);
     assert.equal(message.attributes?.user_id, 'UMEMBER');
     const prompt = String(message.contents);
     modelCalls.push(prompt);

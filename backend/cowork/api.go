@@ -100,6 +100,7 @@ type Workspace struct {
 	ActionApprovals         []actionApproval                  `json:",omitempty"`
 	ChannelApprovals        []channelApproval                 `json:",omitempty"`
 	ToolGrants              map[string][]toolGrant            `json:",omitempty"`
+	ScheduleFires           map[string]int64                  `json:",omitempty"`
 }
 
 var roles = map[string]bool{"Developer": true, "Product Manager": true, "Sales Lead": true, "Social Media": true}
@@ -142,6 +143,7 @@ func view(w http.ResponseWriter, d *database, a Account) {
 	space.ActionApprovals = nil
 	space.ChannelApprovals = nil
 	space.ToolGrants = nil
+	space.ScheduleFires = nil
 	if space.Tasks != nil {
 		tasks := make([]Task, 0, len(space.Tasks))
 		for _, task := range space.Tasks {
@@ -245,6 +247,7 @@ type workerRequest struct {
 	AgentConnectionKey       string              `json:",omitempty"`
 	AgentConnectionIDs       *[]string           `json:",omitempty"`
 	AgentConnectionPaused    bool                `json:",omitempty"`
+	ScheduleSession          string              `json:",omitempty"`
 	CanScheduleGmailDigest   bool                `json:",omitempty"`
 	GmailDigestBlocker       string              `json:",omitempty"`
 	UseWorkspaceMemory       bool                `json:",omitempty"`
@@ -334,7 +337,7 @@ func API(w http.ResponseWriter, r *http.Request) {
 	var subject, clerkSessionID string
 	var sessionMFA bool
 	var profile clerkProfile
-	if clerkEnabled() && !strings.HasPrefix(route, "guest/") {
+	if clerkEnabled() && route != "schedule/authorize" && !strings.HasPrefix(route, "guest/") {
 		if route == "signup" || route == "login" || route == "logout" {
 			fail(w, http.StatusGone, "Use Clerk to sign in or out.")
 			return
@@ -375,6 +378,15 @@ func API(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(route, "guest/") {
 		guestSession(w, r, d, route)
+		return
+	}
+	if route == "schedule/authorize" {
+		account, ok := workerAccount(r, d, route)
+		if !ok || d.Workspaces[account.Workspace] == nil {
+			fail(w, 403, "A signed-in agent turn is required to schedule an action.")
+			return
+		}
+		authorizeConversationSchedule(w, r, d.Workspaces[account.Workspace], account)
 		return
 	}
 	account, ok := d.Accounts[d.Sessions[tokenFor(r)]]

@@ -52,6 +52,9 @@ export async function eraseWorkspace(options: Options) {
     if (await exists(resolve(stateDir, 'state.json'))) throw new Error('Legacy state.json requires migration/removal before erasure');
     let threads: { id: string; resourceId: string }[] = [];
     const workflowTables = new Map<string, string>();
+    const scheduledRunPrefix = 'sched_schedule_cowork-';
+    const workspaceSchedulePrefix = `schedule_cowork-${workspace}-`;
+    const scheduleTables = new Map<string, string>();
     if (sqlite) {
       for (const [name, column] of [
         ['mastra_workflow_snapshot', 'run_id'],
@@ -63,10 +66,18 @@ export async function eraseWorkspace(options: Options) {
         const table = identifier(name);
         const key = identifier(column);
         const unattributed = await sqlite.execute(`SELECT 1 FROM ${table} WHERE ${key} IS NULL
-          OR ${key} NOT LIKE 'cowork:%:%' OR length(${key}) != 92 OR substr(${key}, 56, 1) != ':'
-          OR substr(${key}, 8, 48) GLOB '*[^0-9a-f]*' LIMIT 1`);
+          OR NOT (
+            (${key} LIKE 'cowork:%:%' AND length(${key}) = 92 AND substr(${key}, 56, 1) = ':'
+              AND substr(${key}, 8, 48) NOT GLOB '*[^0-9a-f]*')
+            OR (substr(${key}, 1, 22) = '${scheduledRunPrefix}' AND substr(${key}, 71, 1) = '-'
+              AND substr(${key}, 23, 48) NOT GLOB '*[^0-9a-f]*')
+          ) LIMIT 1`);
         if (unattributed.rows.length) throw new Error('Unattributed workflow runs require an ownership-reviewed erasure plan');
         workflowTables.set(table, key);
+      }
+      for (const [name, column] of [['mastra_schedule_triggers', 'schedule_id'], ['mastra_schedules', 'id']]) {
+        const result = await sqlite.execute({ sql: "SELECT name FROM sqlite_master WHERE type='table' AND name=?", args: [name] });
+        if (result.rows.length) scheduleTables.set(identifier(name), identifier(column));
       }
       // These stores are unused by the current runtime. If that changes, require an
       // ownership-aware cleanup implementation rather than silently leaving content behind.
@@ -114,7 +125,13 @@ export async function eraseWorkspace(options: Options) {
     if (sqlite) {
       await sqlite.execute('PRAGMA secure_delete=ON');
       for (const [table, key] of workflowTables) {
-        await sqlite.execute({ sql: `DELETE FROM ${table} WHERE ${key} LIKE ?`, args: [`cowork:${workspace}:%`] });
+        await sqlite.execute({
+          sql: `DELETE FROM ${table} WHERE ${key} LIKE ? OR ${key} GLOB ?`,
+          args: [`cowork:${workspace}:%`, `sched_${workspaceSchedulePrefix}*`],
+        });
+      }
+      for (const [table, key] of scheduleTables) {
+        await sqlite.execute({ sql: `DELETE FROM ${table} WHERE ${key} GLOB ?`, args: [`${workspaceSchedulePrefix}*`] });
       }
       store = new LibSQLStore({ id: 'cowork-erasure', url: `file:${memoryFile}` });
       const memory = new Memory({ storage: store });

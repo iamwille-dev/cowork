@@ -223,6 +223,25 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 				AgentID: activeAgent.ID, PrivateChannel: true, Expires: time.Now().Add(3 * time.Minute).Unix()})
 		}
 		jsonReply(w, 200, result)
+	case "/internal/channel-tools/schedule/authorize":
+		var data conversationSchedule
+		if json.Unmarshal(input.Data, &data) != nil {
+			fail(w, 400, "Invalid scheduled action.")
+			return
+		}
+		actor := input.channelActor
+		actor.VerifiedSlackEmail = ""
+		if actor.Channel == "slack" {
+			agent, active := scheduledSlackAgent(space, actor.Agent)
+			if !active || agent.ID != activeAgent.ID {
+				fail(w, 403, "Slack agent unavailable.")
+				return
+			}
+		}
+		issueScheduledActionGrant(w, r, scheduledActionGrant{
+			conversationSchedule: data, Workspace: space.ID, Thread: actor.boundThreadID(space),
+			Agent: activeAgent.ID, Role: role, Channel: &actor,
+		})
 	case "/internal/channel-tools/reminder":
 		var data struct {
 			Text string

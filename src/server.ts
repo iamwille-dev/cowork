@@ -90,6 +90,7 @@ async function worker(request: IncomingMessage, response: ServerResponse) {
 }
 
 createServer(worker).listen(4401, '127.0.0.1');
+await mastra.startWorkers();
 
 const slackListener = getRequestListener(createSlackHandler(mastra, liveModel));
 const telegramListener = getRequestListener(createTelegramHandler(mastra));

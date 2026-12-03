@@ -163,6 +163,7 @@ func prepareWebTurn(d *database, space *Workspace, account Account, agent worksp
 	request := workerRequest{
 		Role: agent.Role, AgentName: agent.Name, WorkspaceID: space.ID, ThreadID: threadID, TimeZone: zone,
 		UseWorkspaceMemory: !hasGuests, ToolGrants: append([]toolGrant(nil), space.ToolGrants[account.ID]...),
+		ScheduleSession:        newWorkerSession(account.ID),
 		CanScheduleGmailDigest: account.ID == space.Owner && !hasGuests && space.AgentConnectionEnabled,
 	}
 	if !hasGuests {

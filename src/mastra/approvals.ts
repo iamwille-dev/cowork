@@ -60,6 +60,8 @@ export function toolApprovalScope(tool: string, args: Record<string, unknown>): 
 
 export function requireToolApproval(grants: readonly ToolGrant[] = []): RequireToolApprovalFn {
   return ({ toolName, args }) => {
+    // These tools bind schedules to the current requester and conversation.
+    if (['scheduleAction', 'listScheduledActions', 'manageScheduledAction'].includes(toolName)) return false;
     const scope = toolApprovalScope(toolName, args);
     return !grants.some(({ Tool, Scope }) => Tool === toolName && Scope === scope);
   };

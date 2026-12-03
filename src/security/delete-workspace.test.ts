@@ -40,12 +40,30 @@ test('operator erasure removes synthetic workspace data, revokes Gmail, and pres
   const store=new LibSQLStore({id:'erasure-test',url:`file:${stateDir}/memory.db`});await store.init();
   const memory=new Memory({storage:store});
   for(const w of [a,b]) await memory.saveThread({thread:{id:`cowork:${w}:default`,resourceId:w,title:'Synthetic',metadata:{workingMemory:w===a?marker:'KEEP'},createdAt:new Date(),updatedAt:new Date()}});
+  const schedules = (await store.getStore('schedules'))!;
+  const now = Date.now();
+  const ids = new Map([a, b].map(workspace => [workspace, `schedule_cowork-${workspace}-${randomUUID()}`]));
+  for (const [workspace, id] of ids) {
+    await schedules.createSchedule({
+      id, target: { type: 'workflow', workflowId: 'cowork-scheduled-action', resourceId: workspace },
+      cron: '0 * * * *', status: 'active', nextFireAt: now + 60_000, createdAt: now, updatedAt: now,
+      metadata: { title: workspace === a ? marker : 'KEEP' },
+    });
+    await schedules.recordTrigger({
+      scheduleId: id, runId: `sched_${id}_${now}`, scheduledFireAt: now, actualFireAt: now, outcome: 'published',
+    });
+  }
   await store.close();
   const workflows=createClient({url:`file:${stateDir}/memory.db`});
   for (const workspace of [a,b]) await workflows.execute({
     sql: `INSERT INTO mastra_workflow_snapshot(workflow_name,run_id,snapshot,"createdAt","updatedAt")
       VALUES('agentic-loop',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
     args: [`cowork:${workspace}:${randomUUID()}`, JSON.stringify({ contents: workspace === a ? marker : 'KEEP' })],
+  });
+  for (const [workspace, id] of ids) await workflows.execute({
+    sql: `INSERT INTO mastra_workflow_snapshot(workflow_name,run_id,snapshot,"createdAt","updatedAt")
+      VALUES('cowork-scheduled-action',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+    args: [`sched_${id}_${now}`, JSON.stringify({ contents: workspace === a ? marker : 'KEEP' })],
   });
   workflows.close();
   const slack=createClient({url:`file:${stateDir}/slack-oauth.db`});
@@ -67,8 +85,11 @@ test('operator erasure removes synthetic workspace data, revokes Gmail, and pres
   const sqlite=createClient({url:`file:${stateDir}/memory.db`});
   assert.equal((await sqlite.execute('SELECT count(*) AS n FROM mastra_threads')).rows[0].n,1);
   const remainingRuns = (await sqlite.execute('SELECT run_id FROM mastra_workflow_snapshot')).rows;
-  assert.equal(remainingRuns.length,1);
-  assert.match(String(remainingRuns[0].run_id), new RegExp(`^cowork:${b}:`));
+  assert.equal(remainingRuns.length, 2);
+  assert.ok(remainingRuns.some(({ run_id }) => String(run_id).startsWith(`cowork:${b}:`)));
+  assert.ok(remainingRuns.some(({ run_id }) => run_id === `sched_${ids.get(b)}_${now}`));
+  assert.deepEqual((await sqlite.execute('SELECT id FROM mastra_schedules')).rows.map(row => row.id), [ids.get(b)]);
+  assert.deepEqual((await sqlite.execute('SELECT schedule_id FROM mastra_schedule_triggers')).rows.map(row => row.schedule_id), [ids.get(b)]);
   assert.equal((await sqlite.execute({sql:'SELECT id FROM mastra_threads WHERE "resourceId"=?',args:[b]})).rows.length,1);sqlite.close();
   const kept=createClient({url:`file:${stateDir}/slack-oauth.db`});assert.equal((await kept.execute('SELECT tokens FROM cowork_slack_configuration')).rows[0].tokens,'KEEP');kept.close();
   await assert.rejects(readFile(resolve(stateDir,'artifacts',task,'index.html')));

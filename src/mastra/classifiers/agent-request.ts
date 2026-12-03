@@ -18,7 +18,7 @@ export const agentRequestClassifier = new Classifier({
         'Use prior messages only to resolve references and follow-ups. Classify the work requested now.',
         'Classify by the requested deliverable, not the topic or where source information is stored. A factual question about an event, an unfamiliar acronym, a general concept, or an existing workspace record is shared. Looking up or summarizing existing Drive material is shared. Creating a specialist deliverable using Drive material belongs to its specialist. Writing, explaining, or operating on specific code belongs to Developer.',
         'Use repository or UI screenshot metadata to clarify an underspecified task. Classify explicit deliverables from the request text.',
-        'For requests to do work later, classify the work itself. Requests only to set a reminder or change an existing task status are shared.',
+        'For requests to do work later, classify the work itself. Requests only to schedule a reminder or conversation message, manage an existing schedule, or change an existing task status are shared.',
         'Shared requests can accompany any role’s work. Choose mixed only for separate deliverables owned by different specialists.',
       ].join(' '),
       criteria: {

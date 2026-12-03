@@ -829,6 +829,33 @@ async function slackWorkspaceUser(team: string, token: string, userId: string) {
       !user.is_restricted && !user.is_ultra_restricted && !user.deleted) return user;
 }
 
+export async function scheduledSlackDelivery({ Agent, Installation, WorkspaceID, SenderID, Conversation }:
+  Pick<ChannelActor, 'Agent' | 'Installation' | 'WorkspaceID' | 'SenderID' | 'Conversation'>) {
+  if (!workerSettings) return;
+  const { rows } = await slackDatabase().execute({
+    sql: 'SELECT team_id, bot_token FROM cowork_slack_agent_installations WHERE installation_id = ? AND workspace = ? AND agent = ?',
+    args: [Installation, WorkspaceID, Agent ?? ''],
+  });
+  const row = rows[0];
+  if (!row) return;
+  const token = decrypt(String(row.bot_token), Installation);
+  if (!await slackWorkspaceUser(String(row.team_id), token, SenderID)) {
+    // A temporary Slack error and a missing member both prevent delivery on this occurrence.
+    throw new Error('Could not verify the Slack participant for this scheduled action.');
+  }
+  const [, channel, threadTs] = Conversation.split(':');
+  return async (actor: ChannelActor, text: string) => {
+    const posted = await slackApi<{ ts?: string }>('chat.postMessage', {
+      channel, ...(threadTs && { thread_ts: threadTs }), text,
+      mrkdwn: 'false', unfurl_links: 'false', unfurl_media: 'false',
+    }, token);
+    if (!posted.ok || !posted.ts) throw new Error('Slack could not deliver the scheduled message.');
+    if (/^slack:C[A-Z0-9]+:[0-9]+\.[0-9]+$/.test(Conversation)) {
+      await saveSlackMessage(actor, { ID: posted.ts, Text: text, At: new Date().toISOString(), Reply: true });
+    }
+  };
+}
+
 async function postSlackApproval(adapter: SlackAdapter, actor: ChannelActor, card: ChannelApprovalCard, settings: SlackApp) {
   await enableManagedSlackInteractivity(settings);
   const prompt = await adapter.postEphemeral(actor.Conversation, actor.SenderID, toolApprovalCard(card, true));

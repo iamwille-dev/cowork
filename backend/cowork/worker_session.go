@@ -29,7 +29,7 @@ func workerAccount(r *http.Request, d *database, route string) (Account, bool) {
 		return Account{}, false
 	}
 	switch route {
-	case "task", "task/schedule", "task/find", "task/update", "reminder":
+	case "task", "task/schedule", "task/find", "task/update", "reminder", "schedule/authorize":
 	default:
 		return Account{}, false
 	}
@@ -44,7 +44,7 @@ func workerAccount(r *http.Request, d *database, route string) (Account, bool) {
 		return Account{}, false
 	}
 	for _, account := range d.Accounts {
-		if id == account.ID && account.ClerkID != "" {
+		if id == account.ID && (account.ClerkID != "" || route == "schedule/authorize" && !clerkEnabled()) {
 			return account, true
 		}
 	}
