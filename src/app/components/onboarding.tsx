@@ -2,7 +2,7 @@
 
 import { Button } from './button';
 import { Input } from './input';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import Image from 'next/image';
 import { ArrowLeftIcon, ArrowRightIcon } from '@heroicons/react/24/outline';
 import { SlackConnectionForm, TelegramConnectionForm } from '../../settings';
@@ -10,6 +10,9 @@ import type { AgentChannel, WorkspaceAgent } from '../lib/workspace-agents';
 import { api } from './api';
 import { ManagedConnections, saveConnectionKey, type AgentGrants } from './managed-connections';
 import { AgentPicker, agentCatalog, type AgentChoices } from './agent-picker';
+import {
+  coworkerSetupProfiles, coworkerSetupReady, type CoworkerSetupState,
+} from '../lib/coworker-setup';
 import catalogStyles from './connection-catalog.module.css';
 type Setup = {
   workspace?: { Agents?: WorkspaceAgent[]; OnboardingStep?: 'tools' | 'channels' };
@@ -39,11 +42,19 @@ export function WorkspaceOnboarding<T extends Setup>({ setup, busy, save, config
   const [keyError, setKeyError] = useState('');
   const [keySaved, setKeySaved] = useState(false);
   const [toolBusy, setToolBusy] = useState(false);
+  const [setupStates, setSetupStates] = useState<CoworkerSetupState[]>([]);
   const [connectedSlack, setConnectedSlack] = useState<Record<string, boolean>>({});
   const [connectedTelegram, setConnectedTelegram] = useState<Record<string, boolean>>({});
   const heading = useRef<HTMLHeadingElement>(null);
   const stage = setup?.workspace?.OnboardingStep;
-  const agents = setup?.workspace?.Agents ?? [];
+  const workspaceAgents = setup?.workspace?.Agents;
+  const agents = workspaceAgents ?? [];
+  const setupProfiles = useMemo(() => coworkerSetupProfiles(workspaceAgents ?? []), [workspaceAgents]);
+  const toolsReady = setupProfiles.length === 0
+    || (setupStates.length === setupProfiles.length && coworkerSetupReady(setupStates));
+  const updateSetupStates = useCallback((states: CoworkerSetupState[]) => {
+    setSetupStates((current) => current.join() === states.join() ? current : states);
+  }, []);
 
   useEffect(() => {
     if (setup) return;
@@ -116,6 +127,7 @@ export function WorkspaceOnboarding<T extends Setup>({ setup, busy, save, config
       <div className={catalogStyles.layout}>
         <ManagedConnections enabled={managed} agents={agents} grants={grants} onGrants={saveGrants} savingGrants={busy}
           keySaved={configured || keySaved} saveKey={async (value) => { await saveConnectionKey(value); setKeySaved(true); }}
+          setupProfiles={setupProfiles} onSetupStates={updateSetupStates}
           onBusy={setToolBusy} onboarding />
         <aside className={catalogStyles.team} aria-label="Your agents">
           <header className={catalogStyles.teamHeader}><h2>Your agents</h2></header>
@@ -129,10 +141,11 @@ export function WorkspaceOnboarding<T extends Setup>({ setup, busy, save, config
             })}
           </ul>
           <footer className={catalogStyles.teamFooter}>
-            <Button type="button" disabled={busy || keyBusy || toolBusy}
-              onClick={() => void save({ Step: 'channels' })}>
+            <Button type="button" disabled={busy || keyBusy || toolBusy || !toolsReady}
+              onClick={() => { if (toolsReady) void save({ Step: 'channels' }); }}>
               Continue to channels <ArrowRightIcon className="size-4" aria-hidden="true" />
             </Button>
+            {!toolsReady && setupProfiles.length > 0 && <p className="text-sm text-[var(--muted)]" role="status">Complete the required Developer setup before continuing.</p>}
             {configured || keySaved ? <div><span className="status review" role="status">Agent Connections key saved</span></div>
               : keyOpen ? <form className="stack" onSubmit={(event) => submit(event, (data) => { void saveExistingKey(data); })}>
                 <label>Agent Connections key

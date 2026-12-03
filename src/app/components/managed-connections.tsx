@@ -2,11 +2,14 @@
 
 import { Button } from './button';
 import { Input, Textarea } from './input';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { api } from './api';
 import { Select } from './select';
 import { ConnectionCatalog, connectionApps, type ConnectionAppId } from './connection-catalog';
 import type { WorkspaceAgent } from '../lib/workspace-agents';
+import {
+  coworkerSetupState, type CoworkerSetupProfile, type CoworkerSetupState,
+} from '../lib/coworker-setup';
 
 const prefix = '/integrations/agent-connections';
 type Provider = Exclude<ConnectionAppId, 'ssh'>;
@@ -36,7 +39,7 @@ function formData(event: FormEvent<HTMLFormElement>) {
   return Object.fromEntries(new FormData(event.currentTarget));
 }
 
-export function ManagedConnections({ enabled, agents, grants, onGrants, savingGrants, keySaved, saveKey, onboarding = false, onBusy }: {
+export function ManagedConnections({ enabled, agents, grants, onGrants, savingGrants, keySaved, saveKey, onboarding = false, onBusy, setupProfiles = [], onSetupStates }: {
   enabled: boolean;
   agents: WorkspaceAgent[];
   grants: AgentGrants;
@@ -46,6 +49,8 @@ export function ManagedConnections({ enabled, agents, grants, onGrants, savingGr
   saveKey: (value: string) => Promise<void>;
   onboarding?: boolean;
   onBusy?: (value: boolean) => void;
+  setupProfiles?: CoworkerSetupProfile[];
+  onSetupStates?: (states: CoworkerSetupState[]) => void;
 }) {
   const [connections, setConnections] = useState<Connection[]>();
   const [providers, setProviders] = useState<Partial<Record<Provider, boolean>> | null>();
@@ -57,6 +62,13 @@ export function ManagedConnections({ enabled, agents, grants, onGrants, savingGr
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
+  const setupStates = useMemo(() => setupProfiles.map((profile) => coworkerSetupState({
+    profile, enabled, providers, connections, grants, saving: savingGrants,
+  })), [connections, enabled, grants, providers, savingGrants, setupProfiles]);
+
+  useEffect(() => {
+    onSetupStates?.(setupStates);
+  }, [onSetupStates, setupStates]);
 
   const refresh = useCallback(async () => {
     setLoadError('');
@@ -139,6 +151,28 @@ export function ManagedConnections({ enabled, agents, grants, onGrants, savingGr
   if (!enabled && !onboarding) return null;
 
   return <div className="stack">
+    {setupProfiles.map((profile, index) => {
+      const setupState = setupStates[index];
+      const connected = setupState !== 'loading' && setupState !== 'unavailable' && setupState !== 'not-connected';
+      const granted = setupState === 'ready';
+      return <section key={profile.agent.ID} className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4" aria-labelledby={`setup-${profile.agent.ID}`}>
+        <div className="stack">
+          <div>
+            <p className="text-sm font-semibold text-[var(--accent-text)]">Developer setup</p>
+            <h2 id={`setup-${profile.agent.ID}`} className="text-xl font-semibold">{profile.title}</h2>
+            <p className="text-[var(--muted)]">{profile.description}</p>
+          </div>
+          <ol className="grid gap-2" aria-label={`Setup checklist for ${profile.agent.Name}`}>
+            <li className="flex items-center justify-between gap-3"><span>1. Agent Connections is available</span><span className={`status ${setupState === 'unavailable' ? 'attention' : 'review'}`}>{setupState === 'loading' ? 'Checking' : setupState === 'unavailable' ? 'Blocked' : 'Ready'}</span></li>
+            <li className="flex items-center justify-between gap-3"><span>2. Connect a GitHub account</span><span className={`status ${connected ? 'review' : 'attention'}`}>{connected ? 'Connected' : setupState === 'loading' ? 'Checking' : 'Required'}</span></li>
+            <li className="flex items-center justify-between gap-3"><span>3. Allow access for {profile.agent.Name}</span><span className={`status ${granted ? 'review' : 'attention'}`}>{granted ? 'Complete' : setupState === 'saving' ? 'Saving' : 'Required'}</span></li>
+          </ol>
+          {setupState === 'unavailable' && <p role="alert" className="rounded-lg bg-[var(--warning-bg)] p-3 text-[var(--warning)]">GitHub through Agent Connections is required for Developer setup, but it is unavailable on this deployment. Configure Agent Connections, then retry.</p>}
+          {setupState === 'not-connected' && <p className="text-sm text-[var(--muted)]">Connect GitHub below. OAuth and repository access stay behind Agent Connections so requests can be logged and audited.</p>}
+          {setupState === 'not-granted' && <p className="text-sm text-[var(--muted)]">Under the connected GitHub account, select {profile.agent.Name} in “Allow access for.”</p>}
+        </div>
+      </section>;
+    })}
     <ConnectionCatalog busy={busy} serviceError={enabled ? loadError : 'Tool connections are unavailable on this deployment.'}
       retry={enabled && loadError ? () => void refresh() : undefined}
       apps={connectionApps.map((app) => ({
@@ -150,6 +184,9 @@ export function ManagedConnections({ enabled, agents, grants, onGrants, savingGr
         connect: () => connectApp(app.id),
         alternate: app.id === 'github'
           ? { label: 'Use an existing installation', run: () => { void connect('github', true); } }
+          : undefined,
+        required: setupProfiles.flatMap(({ requirements }) => requirements).find(({ provider }) => provider === app.id)
+          ? { label: 'Required', description: `Required for ${setupProfiles.filter(({ requirements }) => requirements.some(({ provider }) => provider === app.id)).map(({ agent }) => agent.Name).join(', ')}. ${app.description}` }
           : undefined,
       }))} />
     {!onboarding && sshOpen && <section className="setup-tool" aria-label="Connect an SSH host">

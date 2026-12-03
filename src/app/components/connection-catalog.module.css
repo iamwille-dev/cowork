@@ -126,7 +126,16 @@
 }
 
 .app + .app, .catalogFooter, .setupNote { border-top: 1px solid var(--line); }
-.appInfo h3 { font-size: 1rem; font-weight: 650; }
+.app[data-required="true"] { background: var(--tint); }
+.appInfo h3 { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 1rem; font-weight: 650; }
+.required {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: white;
+  font-size: .6875rem;
+  font-weight: 650;
+}
 .appInfo p { overflow-wrap: anywhere; }
 .appInfo .category { display: inline-block; margin-top: 4px; color: var(--muted); font-size: .75rem; }
 
