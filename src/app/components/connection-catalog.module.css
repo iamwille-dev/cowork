@@ -18,6 +18,7 @@
 }
 
 .intro h1:focus { outline: none; }
+.intro > p { max-width: 65ch; }
 
 .layout {
   display: grid;
@@ -26,12 +27,24 @@
   gap: clamp(16px, 3vw, 28px);
 }
 
-.team, .catalog {
+.team, .catalog, .requirement {
   min-width: 0;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);
 }
+
+.requirement h2, .requirement li, .requirement p { padding: 12px 16px; }
+.requirement h2 { font-size: 1.125rem; font-weight: 650; overflow-wrap: anywhere; }
+.requirement li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 12px;
+}
+.requirement li, .requirement p { border-top: 1px solid var(--line); }
+.requirement p { color: var(--muted); overflow-wrap: anywhere; }
 
 .teamHeader, .teamList, .teamFooter {
   padding: 16px;
@@ -126,7 +139,16 @@
 }
 
 .app + .app, .catalogFooter, .setupNote { border-top: 1px solid var(--line); }
-.appInfo h3 { font-size: 1rem; font-weight: 650; }
+.app[data-required="true"] { background: var(--tint); }
+.appInfo h3 { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 1rem; font-weight: 650; }
+.required {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--accent-text);
+  font-size: .6875rem;
+  font-weight: 650;
+}
 .appInfo p { overflow-wrap: anywhere; }
 .appInfo .category { display: inline-block; margin-top: 4px; color: var(--muted); font-size: .75rem; }
 

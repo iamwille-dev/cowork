@@ -144,15 +144,17 @@ export function repositoryInventory(connection: AgentConnection | undefined, tok
     inputSchema: z.object({ provider: z.enum(['github', 'gitlab']).optional().describe('Specify only if the participant requests a provider.') }),
     execute: async ({ provider }) => {
       const results: Inventory[] = [];
+      let connectedInventory = false;
       if (connection?.hasTools('github_list_installations', 'github_list_repositories') && provider !== 'gitlab') {
         const result = inventory('Agent Connections GitHub App', 'github');
         const available = await connection.connect((client) => connectedGithub(client, result)).catch(() => false);
-        if (result.repositories.size || (available && !tokens.github)) results.push(result);
+        connectedInventory = available || result.repositories.size > 0;
+        if (connectedInventory) results.push(result);
       }
       if (!results.some(({ provider }) => provider === 'github') && provider !== 'gitlab' && tokens.github) {
         results.push(await builtInInventory('github', tokens.github));
       }
-      if (provider !== 'github' && tokens.gitlab && (provider === 'gitlab' || !results.some((result) => result.source === 'Agent Connections GitHub App' && result.repositories.size))) {
+      if (provider !== 'github' && tokens.gitlab && !connectedInventory) {
         results.push(await builtInInventory('gitlab', tokens.gitlab));
       }
       if (!results.length) return { error: 'No usable repository access was found. Check the Agent Connections GitHub grant or the workspace GitHub or GitLab token.' };

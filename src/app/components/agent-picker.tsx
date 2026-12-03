@@ -31,6 +31,16 @@ type AgentPickerProps = {
   continueSetup: (agents: { ID: AgentId; Name: string }[]) => void;
 };
 
+export function SetupProgress({ step }: { step: 'Agents' | 'Setup' | 'Channels' }) {
+  return <ol className={styles.progress} aria-label="Workspace setup progress">
+    {(['Agents', 'Setup', 'Channels'] as const).map((label, index) => (
+      <li key={label} aria-current={step === label ? 'step' : undefined}>
+        {index > 0 && <ChevronRightIcon aria-hidden="true" />}{label}
+      </li>
+    ))}
+  </ol>;
+}
+
 export function AgentPicker({ choices, setChoices, busy, join, continueSetup }: AgentPickerProps) {
   const rosterButtons = useRef<Partial<Record<AgentId, HTMLButtonElement>>>({});
   const team = agentCatalog.filter(({ id }) => choices[id]?.added);
@@ -45,11 +55,7 @@ export function AgentPicker({ choices, setChoices, busy, join, continueSetup }: 
   return (
     <section className={styles.picker} aria-labelledby="agent-picker-title">
       <header className={styles.intro}>
-        <ol className={styles.progress} aria-label="Workspace setup progress">
-          <li aria-current="step">Agents</li>
-          <li><ChevronRightIcon aria-hidden="true" /> Tools</li>
-          <li><ChevronRightIcon aria-hidden="true" /> Channels</li>
-        </ol>
+        <SetupProgress step="Agents" />
         <h1 id="agent-picker-title">Choose your agents</h1>
         <p>Choose one or more roles. Use the role name or enter your own.</p>
       </header>
@@ -120,7 +126,7 @@ export function AgentPicker({ choices, setChoices, busy, join, continueSetup }: 
           )}
           <div className={styles.actions}>
             <Button type="submit" disabled={busy || team.length === 0}>
-              {busy ? 'Saving…' : 'Continue to tools'} <ArrowRightIcon className="size-4" aria-hidden="true" />
+              {busy ? 'Saving…' : 'Continue to setup'} <ArrowRightIcon className="size-4" aria-hidden="true" />
             </Button>
             <button className={styles.join} type="button" disabled={busy} onClick={join}>I have an invite code</button>
           </div>

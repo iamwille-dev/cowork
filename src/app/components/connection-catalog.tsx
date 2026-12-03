@@ -29,6 +29,7 @@ type CatalogApp = {
   connected: number;
   connect?: () => void;
   alternate?: { label: string; run: () => void };
+  required?: { label: string; description: string };
 };
 
 const pageSize = 6;
@@ -53,7 +54,7 @@ export function ConnectionCatalog({ apps, busy, serviceError, retry }: {
   const matches = apps.filter(({ name, category, description }) => {
     const searchable = `${name} ${category} ${description}`.toLowerCase();
     return terms.every((term) => searchable.includes(term));
-  });
+  }).toSorted((left, right) => Number(Boolean(right.required)) - Number(Boolean(left.required)));
   const pages = Math.max(1, Math.ceil(matches.length / pageSize));
   const current = Math.min(page, pages);
   const first = (current - 1) * pageSize;
@@ -79,16 +80,16 @@ export function ConnectionCatalog({ apps, busy, serviceError, retry }: {
       </header>
       {serviceError && <div className={styles.notice} role="alert">
         <p>{serviceError}</p>
-        {retry && <Button variant="quiet" type="button" onClick={retry}>Retry</Button>}
+        {retry && <Button variant="quiet" type="button" disabled={busy} onClick={retry}>Retry</Button>}
       </div>}
       {matches.length ? (
         <ul role="list">
-          {matches.slice(first, last).map(({ id, name, category, description, icon: Icon, availability, connected, connect, alternate }) => (
-            <li key={id} className={styles.app}>
+          {matches.slice(first, last).map(({ id, name, category, description, icon: Icon, availability, connected, connect, alternate, required }) => (
+            <li key={id} className={styles.app} data-required={required ? 'true' : undefined}>
               <span className={styles.appIcon}><Icon aria-hidden="true" /></span>
               <div className={styles.appInfo}>
-                <h3>{name}</h3>
-                <p>{description}</p>
+                <h3>{name} {required && <span className={styles.required}>{required.label}</span>}</h3>
+                <p>{required?.description ?? description}</p>
                 <span className={styles.category}>{category}</span>
               </div>
               <div className={styles.appAction}>
