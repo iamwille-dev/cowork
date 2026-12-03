@@ -2,60 +2,71 @@ import type { WorkspaceAgent } from './workspace-agents';
 
 export type CoworkerSetupRequirement = {
   connector: 'agent-connections';
-  provider: 'github';
+  provider: string;
   title: string;
   description: string;
 };
 
-export type CoworkerSetupProfile = {
-  agent: WorkspaceAgent;
-  type: 'developer';
+type SetupDefinition = {
+  type: string;
   title: string;
   description: string;
-  requirements: CoworkerSetupRequirement[];
+  requirements: readonly CoworkerSetupRequirement[];
 };
 
+export type CoworkerSetupProfile = SetupDefinition & { agent: WorkspaceAgent };
 export type ConnectionSummary = { id: string; kind: string };
-export type ProviderSummary = Partial<Record<'github', boolean>> | null | undefined;
-export type CoworkerSetupState = 'loading' | 'unavailable' | 'not-connected' | 'not-granted' | 'saving' | 'ready';
+export type ProviderSummary = Partial<Record<string, boolean>>;
+export type CoworkerSetupState = 'loading' | 'connector-unavailable' | 'provider-unavailable' |
+  'accounts-unavailable' | 'not-connected' | 'not-granted' | 'saving' | 'ready';
 
-const developerRequirement: CoworkerSetupRequirement = {
-  connector: 'agent-connections',
-  provider: 'github',
-  title: 'Connect GitHub through Agent Connections',
-  description: 'Connect a GitHub account, then allow your Developer coworker to use it. Repository requests are logged in Agent Connections.',
-};
-
-export function coworkerSetupProfiles(agents: WorkspaceAgent[]): CoworkerSetupProfile[] {
-  return agents.flatMap((agent) => agent.Role.toLowerCase() === 'developer' ? [{
-    agent,
-    type: 'developer' as const,
+const setupDefinitions = new Map<string, SetupDefinition>([
+  ['developer', {
+    type: 'developer',
     title: 'Set up your Developer coworker',
-    description: 'Give your Developer secure, auditable access to the repositories it will work with.',
-    requirements: [developerRequirement],
-  }] : []);
+    description: 'Connect GitHub through Agent Connections and grant access so your Developer can work with your repositories.',
+    requirements: [{
+      connector: 'agent-connections',
+      provider: 'github',
+      title: 'GitHub',
+      description: 'Choose which repositories your Developer can access. Repository requests appear in Settings → Activity.',
+    }],
+  }],
+]);
+
+export function coworkerSetupProfiles(agents: readonly WorkspaceAgent[]): CoworkerSetupProfile[] {
+  return agents.flatMap((agent) => {
+    const definition = setupDefinitions.get(agent.Role.toLowerCase());
+    return definition ? [{ ...definition, agent }] : [];
+  });
 }
 
 export function coworkerSetupState({
-  profile, enabled, providers, connections, grants, saving = false,
+  requirement, agentId, enabled, providers, connections, grants, refreshing = false, saving = false,
 }: {
-  profile: CoworkerSetupProfile;
+  requirement: CoworkerSetupRequirement;
+  agentId: string;
   enabled: boolean;
-  providers: ProviderSummary;
-  connections: ConnectionSummary[] | undefined;
+  providers: ProviderSummary | null | undefined;
+  connections: readonly ConnectionSummary[] | null | undefined;
   grants: Record<string, string[]>;
+  refreshing?: boolean;
   saving?: boolean;
 }): CoworkerSetupState {
-  if (!enabled || providers === null) return 'unavailable';
-  if (providers === undefined || connections === undefined) return 'loading';
-  if (!providers.github) return 'unavailable';
-  const githubIDs = new Set(connections.filter(({ kind }) => kind === 'github').map(({ id }) => id));
-  if (!githubIDs.size) return 'not-connected';
+  if (!enabled) return 'connector-unavailable';
+  if (refreshing || providers === undefined) return 'loading';
+  if (providers === null) return 'connector-unavailable';
+  if (!providers[requirement.provider]) return 'provider-unavailable';
+  if (connections === undefined) return 'loading';
+  if (connections === null) return 'accounts-unavailable';
+
+  const accounts = connections.filter(({ kind }) => kind === requirement.provider);
+  if (!accounts.length) return 'not-connected';
   if (saving) return 'saving';
-  if (!(grants[profile.agent.ID] ?? []).some((id) => githubIDs.has(id))) return 'not-granted';
-  return 'ready';
+  const granted = grants[agentId] ?? [];
+  return accounts.some(({ id }) => granted.includes(id)) ? 'ready' : 'not-granted';
 }
 
-export function coworkerSetupReady(states: CoworkerSetupState[]) {
+export function coworkerSetupReady(states: readonly CoworkerSetupState[]) {
   return states.every((state) => state === 'ready');
 }

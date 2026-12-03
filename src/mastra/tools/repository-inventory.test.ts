@@ -67,3 +67,43 @@ test('uses successful Agent Connections GitHub tools without workspace-token fal
     connection_id: 'github-1', owner: 'example', repo: 'demo',
   });
 });
+
+test('an empty Agent Connections inventory is a usable GitHub result', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected legacy token request'); });
+  const connection: AgentConnection = {
+    hasTools: () => true,
+    connect: async (use) => use({
+      callTool: async ({ name }) => ({
+        content: [],
+        structuredContent: name === 'list_connections'
+          ? { connections: [{ id: 'github-1', kind: 'github' }] }
+          : { data: { total_count: 0, installations: [] } },
+      }),
+    }),
+  };
+  const tool = repositoryInventory(connection, { github: 'legacy-github', gitlab: 'legacy-gitlab' });
+  assert.deepEqual(await tool.execute?.({}), {
+    sources: [{ source: 'Agent Connections GitHub App', provider: 'github', count: 0, complete: true, truncated: false, repositories: [] }],
+  });
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('uses a saved workspace token when Agent Connections cannot provide an inventory', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json([
+    { full_name: 'legacy/demo', html_url: 'https://github.com/legacy/demo' },
+  ]));
+  const connection: AgentConnection = {
+    hasTools: () => true,
+    connect: async (use) => use({
+      callTool: async () => ({ content: [], structuredContent: { connections: [] } }),
+    }),
+  };
+  const tool = repositoryInventory(connection, { github: 'legacy-github' });
+  assert.deepEqual(await tool.execute?.({ provider: 'github' }), {
+    sources: [{
+      source: 'Cowork workspace token', provider: 'github', count: 1, complete: true, truncated: false,
+      repositories: [{ name: 'legacy/demo', url: 'https://github.com/legacy/demo' }],
+    }],
+  });
+  assert.equal(fetch.mock.callCount(), 1);
+});

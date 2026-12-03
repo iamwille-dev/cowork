@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  coworkerSetupProfiles, coworkerSetupReady, coworkerSetupState, type CoworkerSetupProfile,
+  coworkerSetupProfiles, coworkerSetupReady, coworkerSetupState,
 } from './coworker-setup.ts';
 import type { WorkspaceAgent } from './workspace-agents.ts';
 
 const developer: WorkspaceAgent = { ID: 'developer', Role: 'Developer', Name: 'Ada' };
 const github = { id: 'github-1', kind: 'github' };
-const profile = coworkerSetupProfiles([developer])[0] as CoworkerSetupProfile;
+const [profile] = coworkerSetupProfiles([developer]);
+const [requirement] = profile.requirements;
 
 function state(overrides: Partial<Parameters<typeof coworkerSetupState>[0]> = {}) {
   return coworkerSetupState({
-    profile, enabled: true, providers: { github: true }, connections: [github], grants: {}, ...overrides,
+    requirement, agentId: developer.ID, enabled: true, providers: { github: true }, connections: [github], grants: {}, ...overrides,
   });
 }
 
@@ -26,9 +27,11 @@ test('selects Developer setup profiles and ignores unsupported coworker types', 
 test('reports loading and unavailable Agent Connections states', () => {
   assert.equal(state({ providers: undefined }), 'loading');
   assert.equal(state({ connections: undefined }), 'loading');
-  assert.equal(state({ enabled: false }), 'unavailable');
-  assert.equal(state({ providers: null }), 'unavailable');
-  assert.equal(state({ providers: { github: false } }), 'unavailable');
+  assert.equal(state({ enabled: false }), 'connector-unavailable');
+  assert.equal(state({ providers: null }), 'connector-unavailable');
+  assert.equal(state({ providers: { github: false } }), 'provider-unavailable');
+  assert.equal(state({ connections: null, grants: { developer: ['github-1'] } }), 'accounts-unavailable');
+  assert.equal(state({ refreshing: true, grants: { developer: ['github-1'] } }), 'loading');
 });
 
 test('requires a GitHub connection granted to the matching Developer', () => {
@@ -45,4 +48,17 @@ test('all selected setup profiles must be ready', () => {
   assert.equal(coworkerSetupReady([]), true);
   assert.equal(coworkerSetupReady(['ready']), true);
   assert.equal(coworkerSetupReady(['ready', 'not-granted']), false);
+});
+
+test('derives readiness from the configured provider and each selected agent', () => {
+  const second = { ...developer, ID: 'second-developer' };
+  const profiles = coworkerSetupProfiles([developer, second]);
+  const grants = { developer: ['github-1'], 'second-developer': [] };
+  assert.deepEqual(profiles.map(({ agent }) => state({ agentId: agent.ID, grants })), ['ready', 'not-granted']);
+  assert.equal(state({
+    requirement: { ...requirement, provider: 'gmail' },
+    providers: { gmail: true },
+    connections: [github, { id: 'gmail-1', kind: 'gmail' }],
+    grants: { developer: ['gmail-1'] },
+  }), 'ready');
 });

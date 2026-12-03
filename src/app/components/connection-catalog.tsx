@@ -80,7 +80,7 @@ export function ConnectionCatalog({ apps, busy, serviceError, retry }: {
       </header>
       {serviceError && <div className={styles.notice} role="alert">
         <p>{serviceError}</p>
-        {retry && <Button variant="quiet" type="button" onClick={retry}>Retry</Button>}
+        {retry && <Button variant="quiet" type="button" disabled={busy} onClick={retry}>Retry</Button>}
       </div>}
       {matches.length ? (
         <ul role="list">
