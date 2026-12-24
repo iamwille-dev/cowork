@@ -1,0 +1,5669 @@
+{
+  "title": "Cowork Social Media Manager — product, integration, conversation, agent and operational tracking plan",
+  "version": "2.0.0",
+  "date": "2026-12-23",
+  "status": "m1_m2_implemented_pending_live_acceptance",
+  "companion": "PRD.md",
+  "notes": [
+    "Adaptation of the supplied SocialOS tracking plan for Cowork. All 44 M1/M2 event contracts have operation-bound producers; live end-to-end acceptance and coverage limitations are documented in the PRD.",
+    "M1 and M2 instrument workspace-owned Composio connections and canonical web/Slack conversations first. M3 adds Telegram and SMS using the same messaging contracts.",
+    "The declared source is the authoritative event producer; adapters and workers may call a server endpoint that commits the event. Client events are consent-aware observations and cannot prove a domain action.",
+    "Use Cowork workspace and agent instance IDs. Brand is optional until the workspace creates its default brand. A shared provider credential is bound to the workspace, with acting administrator and selected provider resources tracked separately.",
+    "Customer social performance is modeled in PostgreSQL provider observations and normalized facts, independently of PostHog (or the adopted product analytics sink).",
+    "Product analytics contain opaque Cowork identifiers, codes and counts. Exclude raw post/DM/chat/prompt content, names, email addresses, telephone numbers, external message IDs, provider handles/IDs, tokens, OAuth codes, asset URLs, full provider payloads and raw tool arguments. Restricted operational records support reconciliation.",
+    "Exclude staff tests, sandboxes, synthetic fixtures and other non-production traffic from product KPIs. Use explicit is_test and environment values. Respect optional analytics consent.",
+    "Milestone required_events are the implementation exit contract. Optional events are useful for existing platform or later commercial features when those features exist. No new general acquisition or billing product is required to ship the initial integration and conversation milestones.",
+    "PostgreSQL observations and product-event outbox are implemented for on-demand reads and canonical conversation transitions. PostHog delivery is optional and requires live project configuration. The detailed M6 metrics facts and scheduled ingestion remain planned.",
+    "Model token and cost values are emitted only when the worker receives them from the provider. cost_status distinguishes reported costs from unavailable costs. Missing usage is not treated as free."
+  ],
+  "common_envelope": {
+    "type": "object",
+    "required": [
+      "event_id",
+      "event_name",
+      "schema_version",
+      "occurred_at",
+      "received_at",
+      "environment",
+      "is_test",
+      "source",
+      "actor_type",
+      "actor_id",
+      "workspace_id",
+      "agent_id",
+      "brand_id",
+      "conversation_id",
+      "channel",
+      "correlation_id",
+      "properties"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "event_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "event_name": {
+        "type": "string"
+      },
+      "schema_version": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "occurred_at": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "received_at": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "environment": {
+        "enum": [
+          "production",
+          "staging",
+          "test"
+        ]
+      },
+      "source": {
+        "enum": [
+          "client",
+          "server",
+          "worker"
+        ]
+      },
+      "actor_type": {
+        "enum": [
+          "user",
+          "agent",
+          "system",
+          "anonymous"
+        ]
+      },
+      "actor_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "workspace_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "brand_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "correlation_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "properties": {
+        "type": "object"
+      },
+      "is_test": {
+        "type": "boolean"
+      },
+      "agent_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "conversation_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "channel": {
+        "enum": [
+          "web",
+          "slack",
+          "telegram",
+          "sms",
+          null
+        ]
+      }
+    },
+    "conditional_rules": [
+      "event_name and schema_version must match the event registry; validate only declared property names and values. Property required flags are event-specific; properties without required=true may be omitted. All timestamps use UTC ISO 8601; durations are non-negative.",
+      "For tenant events, workspace_id is non-null and derived from the current authorized Cowork context. Agent-related events require the Cowork agent instance ID, never its display name. Anonymous or pre-workspace acquisition events may use nulls where identity is unknown.",
+      "brand_id is non-null for brand-scoped records once a brand exists. Connection, channel, conversation, membership and ops events may have null brand_id. Do not create synthetic brands merely to emit events.",
+      "Conversation events require the canonical Cowork conversation_id where a conversation exists. The top-level channel records the source channel when known. Delivery events use destination_channel as a property; origin may be null for background work. Social platform identifiers are never team messaging channels.",
+      "Authenticated actor_id is a Cowork member ID for human actions across verified channels. Agent/system operations use opaque service/agent identifiers. Public unverified channel or guest-limited messages use a restricted opaque actor reference where collected; no external ID, phone, name, email or customer PII.",
+      "correlation_id links the connection attempt, conversation turn, task, approval, publish operation or sync run to downstream events. It is required for post-authorization authoritative operations; may be null for anonymous client observations and pre-context failures.",
+      "source client: best effort, optional analytics consent. source server/worker: authoritative emit after committed domain change or durable job record. received_at is assigned at ingestion; replays preserve the original event_id and occurred_at.",
+      "Environment must reflect deployment and is_test must include staff tests, sandbox, synthetic data and dry runs, even in production. Production KPI queries filter environment=production and is_test=false."
+    ]
+  },
+  "identity": {
+    "posthog_distinct_id": "Opaque verified Cowork account ID across web/Slack/Telegram/SMS; pseudonymous consented anonymous acquisition ID; dedicated opaque service actor for system/agent events. Never derive distinct ID from contact information.",
+    "group_types": [
+      "workspace",
+      "brand"
+    ],
+    "agent_identity": "Stable Cowork workspace-agent instance ID, set in envelope agent_id; may be null for workspace-wide or pre-agent events. Brand group is set only for actual brand-scoped events.",
+    "workspace_connection_identity": "The Composio user ID is server-derived from Cowork workspace ID; product events use local attempt, connection, resource account and grant IDs. Composio connected-account IDs remain restricted operational metadata.",
+    "conversation_identity": "conversation_id refers to canonical Cowork thread. message_id, turn_id, binding_id, installation_id, identity_link_id and delivery_id are local opaque identifiers; retry/transport IDs remain operational.",
+    "deduplication": "Persist event_id with domain outbox or durable job record; retry same event_id. Enforce domain uniqueness for connection attempts, inbound events, logical turns/messages, outbound destination records, approval revisions, publish operations and provider observations. Deduplicate event_id at sink and reconcile with authoritative records."
+  },
+  "events": [
+    {
+      "name": "signup_completed",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Identity successfully created",
+      "properties": {
+        "auth_method": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "reuse": "Existing Cowork lifecycle transition; reuse authoritative instrumentation if present.",
+      "brand_scoped": false
+    },
+    {
+      "name": "workspace_created",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Workspace committed",
+      "properties": {
+        "entrypoint": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "reuse": "Existing Cowork lifecycle transition; reuse authoritative instrumentation if present.",
+      "brand_scoped": false
+    },
+    {
+      "name": "member_invited",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Authorized invitation committed",
+      "properties": {
+        "role": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "reuse": "Existing Cowork lifecycle transition; reuse authoritative instrumentation if present.",
+      "brand_scoped": false
+    },
+    {
+      "name": "membership_accepted",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Invitation accepted",
+      "properties": {
+        "role": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "reuse": "Existing Cowork lifecycle transition; reuse authoritative instrumentation if present.",
+      "brand_scoped": false
+    },
+    {
+      "name": "integration_connect_started",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Authorized workspace admin creates a persisted one-use OAuth attempt; emit once per attempt.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "connection_attempt_id": {
+          "type": "string",
+          "required": true
+        },
+        "account_type_requested": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend/integrations",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Verify admin scope, attempt ID and event committed before hosted redirect; replay is deduplicated.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "integration_connected",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Composio connection verified active for the saved workspace user, expected auth config and toolkit; local connection committed. Emit once per successful attempt. Resource selection/grants are separate.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "connection_attempt_id": {
+          "type": "string",
+          "required": true
+        },
+        "connection_id": {
+          "type": "string",
+          "required": true
+        },
+        "resource_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": false
+        },
+        "connection_method": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "managed_oauth",
+            "custom_oauth",
+            "legacy_oauth",
+            "unknown_oauth"
+          ]
+        },
+        "is_reconnect": {
+          "type": "boolean",
+          "required": true
+        }
+      },
+      "owner": "backend/integrations",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Reject forged callbacks or mismatch. Compare successful event count with verified committed connections, including reconnect.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "integration_connect_failed",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Persist terminal connection attempt failure, expiration, cancellation or provider denial before the verified connection is active; emit once per failed attempt.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "connection_attempt_id": {
+          "type": "string",
+          "required": true
+        },
+        "error_code": {
+          "type": "string",
+          "required": true
+        },
+        "stage": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "initiation",
+            "authorization",
+            "callback_verification",
+            "expired",
+            "cancelled"
+          ]
+        }
+      },
+      "owner": "backend/integrations",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Simulate denied consent, expiration and mismatch, ensure no integration_connected event for failed attempt.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "integration_reauth_required",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "A locally active connection transitions to degraded or expired due to verified revocation/expiry or required scope loss.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "connection_id": {
+          "type": "string",
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        },
+        "health_state": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "degraded",
+            "expired",
+            "revoked"
+          ]
+        }
+      },
+      "owner": "backend/integrations",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Force auth errors and verify one event per health transition; read surface shows reconnect and stops dispatch.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "integration_disconnected",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Workspace connection authorization is revoked locally; record even if upstream credential cleanup is pending.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "connection_id": {
+          "type": "string",
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        },
+        "cleanup_state": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "pending",
+            "confirmed",
+            "failed",
+            "not_required"
+          ]
+        }
+      },
+      "owner": "backend/integrations",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Disconnect a shared connection and verify resource/agent grants revoked before new execution, and replay keeps same event ID.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "tool_call_completed",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "ai",
+      "source": "worker",
+      "trigger": "Scoped tool attempt finalized by server or worker; tool name is an approved catalog code. Record actual dispatch outcome and available cost; blocked tool calls have a separate authorization reason.",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "required": true
+        },
+        "tool_name": {
+          "type": "string",
+          "required": true
+        },
+        "side_effect_class": {
+          "type": "string",
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        },
+        "tool_attempt_id": {
+          "type": "string",
+          "required": true
+        },
+        "account_id": {
+          "type": "string",
+          "required": false
+        },
+        "platform": {
+          "type": "string",
+          "required": false,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "cost_usd": {
+          "type": "number",
+          "minimum": 0,
+          "required": false
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "safety_incident_opened",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "publishing",
+      "source": "server",
+      "trigger": "Critical or other safety case recorded",
+      "properties": {
+        "incident_id": {
+          "type": "string",
+          "required": true
+        },
+        "severity": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "info",
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ]
+        },
+        "incident_class": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "cross_tenant_access",
+            "cross_audience_exposure",
+            "unauthorized_connection_access",
+            "unauthorized_publication",
+            "duplicate_publication",
+            "duplicate_agent_turn",
+            "unauthorized_reply",
+            "unauthorized_spend",
+            "credential_exposure",
+            "other"
+          ]
+        },
+        "operation_id": {
+          "type": "string",
+          "required": false
+        },
+        "related_entity_ref": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend/security",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "safety_incident_resolved",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "publishing",
+      "source": "server",
+      "trigger": "Incident resolved by authorized operator",
+      "properties": {
+        "incident_id": {
+          "type": "string",
+          "required": true
+        },
+        "severity": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "info",
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ]
+        },
+        "resolution_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend/security",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "data_quality_check_completed",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "ops",
+      "source": "worker",
+      "trigger": "Scheduled reconciliation check finalized",
+      "properties": {
+        "check_name": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "schema_validity",
+            "outbox_reconciliation",
+            "connection_attempt_reconciliation",
+            "inbound_deduplication",
+            "turn_uniqueness",
+            "delivery_reconciliation",
+            "authorization_isolation",
+            "publish_operation_reconciliation",
+            "metric_coverage",
+            "metric_freshness",
+            "provider_correction_replay",
+            "test_traffic_exclusion"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "expected_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "observed_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "window_start": {
+          "type": "string",
+          "required": true
+        },
+        "window_end": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "event_delivery_failed",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "ops",
+      "source": "worker",
+      "trigger": "Outbox delivery retries exhausted or quarantine created",
+      "properties": {
+        "event_name": {
+          "type": "string",
+          "required": true
+        },
+        "error_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "social_agent_enabled",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Workspace first selects/enables Sofia or enrolls an existing Sofia instance in the social pilot; emit once per agent instance enrollment.",
+      "properties": {
+        "enrollment_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "new_agent",
+            "existing_agent",
+            "replacement_agent"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Select Sofia in existing and new workspaces, retry enrollment and verify one event per instance. Workspace ID and agent ID required.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "social_resource_selected",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Authorized administrator commits a verified local social resource under a selected connection.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "connection_id": {
+          "type": "string",
+          "required": true
+        },
+        "account_id": {
+          "type": "string",
+          "required": true
+        },
+        "account_type": {
+          "type": "string",
+          "required": true
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Authorize multiple remote Pages and choose one. Verify resource count matches selection and no unselected resource grant or event.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "social_grant_changed",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "A current workspace agent resource grant is created, updated or revoked.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "account_id": {
+          "type": "string",
+          "required": true
+        },
+        "grant_id": {
+          "type": "string",
+          "required": true
+        },
+        "decision": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "granted",
+            "updated",
+            "revoked"
+          ]
+        },
+        "operation_classes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "read",
+              "publish_approved",
+              "reply_approved"
+            ]
+          },
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Grant to Sofia, revoke and test another agent/workspace. Verify current grants match domain records; no unscoped or stale agent grant.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "social_capability_verified",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Capability check against a selected resource is durably persisted, with documented reason for limited or unavailable behavior.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "account_id": {
+          "type": "string",
+          "required": true
+        },
+        "capability": {
+          "type": "string",
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "verified",
+            "limited",
+            "unavailable",
+            "unverified"
+          ]
+        },
+        "verification_source": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "live_test",
+            "provider_scope_check",
+            "manual_review"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Verify per-account capability from actual tool response or scope evidence. Unsupported capability cannot be marked verified through catalog presence alone.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "social_resource_disconnected",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Local access to a selected provider resource is revoked while independently authorized resources may remain connected.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "connection_id": {
+          "type": "string",
+          "required": true
+        },
+        "account_id": {
+          "type": "string",
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Disconnect one of several Pages sharing a credential; verify only that resource grant is removed and its access is blocked.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "social_read_completed",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "One authorized typed social read attempt finishes; include selected resource and platform for scoped operations, and omit them for the workspace-wide account list. Store coverage and final outcome.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": false,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "account_id": {
+          "type": "string",
+          "required": false
+        },
+        "read_id": {
+          "type": "string",
+          "required": true
+        },
+        "operation": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "list_social_accounts",
+            "list_social_posts",
+            "get_social_post_metrics",
+            "get_social_account_metrics"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "succeeded",
+            "partial",
+            "failed",
+            "blocked"
+          ]
+        },
+        "result_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "pagination_complete": {
+          "type": "boolean",
+          "required": true
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Exercise 4 providers including paging, missing scopes, rate limit and partial results. Compare results and local account/actor context; no raw provider payload or ID in event.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "social_action_blocked",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Current authorization gate rejects a social operation before provider dispatch.",
+      "properties": {
+        "operation_class": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "read",
+            "publish",
+            "reply",
+            "account_management"
+          ]
+        },
+        "account_id": {
+          "type": "string",
+          "required": false
+        },
+        "platform": {
+          "type": "string",
+          "required": false,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "unverified_actor",
+            "workspace_mismatch",
+            "agent_unavailable",
+            "grant_missing",
+            "account_revoked",
+            "capability_unavailable",
+            "approval_required",
+            "policy_denied",
+            "invalid_target",
+            "other"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Attempt forged target, cross-workspace ID and revoked grant; assert no provider call and no foreign workspace/account identifier in analytics. When no trusted workspace context is established, audit in restricted security logs without a tenant product event.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "legacy_social_connection_migrated",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Existing direct Meta resource matched via verified Composio reauthorization, grant switched and legacy path retired for that resource.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook"
+          ]
+        },
+        "account_id": {
+          "type": "string",
+          "required": true
+        },
+        "connection_id": {
+          "type": "string",
+          "required": true
+        },
+        "legacy_connection_ref": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Failure keeps prior verified route usable; successful result preserves resource reference and grants and there is only one active execution path.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "social_resource_discovery_finished",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Verified active connection resource discovery attempt finalized and result stored, independently of the hosted OAuth outcome.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "connection_id": {
+          "type": "string",
+          "required": true
+        },
+        "discovery_id": {
+          "type": "string",
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "succeeded",
+            "partial",
+            "failed"
+          ]
+        },
+        "resource_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend/integrations",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Simulate post-OAuth discovery failure, partial pagination and a successful retry. No integration_connect_failed is emitted for an already active connection.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "integration_cleanup_finished",
+      "schema_version": 2,
+      "milestone": "M1",
+      "domain": "integrations",
+      "source": "server",
+      "trigger": "Provider credential disable/revoke/delete attempt outcome persisted after local disconnect.",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "connector": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "composio",
+            "legacy_meta"
+          ]
+        },
+        "connection_id": {
+          "type": "string",
+          "required": true
+        },
+        "cleanup_attempt_id": {
+          "type": "string",
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "confirmed",
+            "retryable_failure",
+            "failed",
+            "unknown"
+          ]
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend/integrations",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Local permission remains revoked during upstream cleanup error or delay. Retry or reconcile and verify event ID and cleanup state; other resources are preserved when appropriate.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "agent_run_started",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "ai",
+      "source": "worker",
+      "trigger": "Authorized chat turn or background workflow run durably claimed; emit once per run.",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "required": true
+        },
+        "agent_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "social_media",
+            "developer",
+            "product_manager",
+            "sales_lead",
+            "other"
+          ]
+        },
+        "trigger_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "chat",
+            "task",
+            "schedule",
+            "provider_event",
+            "internal"
+          ]
+        },
+        "workflow_version": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "agent_step_completed",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "ai",
+      "source": "worker",
+      "trigger": "Durable step completion recorded",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "required": true
+        },
+        "step_id": {
+          "type": "string",
+          "required": true
+        },
+        "step_type": {
+          "type": "string",
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "agent_run_waiting",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "ai",
+      "source": "worker",
+      "trigger": "Workflow pauses for human or input",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "required": true
+        },
+        "wait_reason": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "agent_run_finished",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "ai",
+      "source": "worker",
+      "trigger": "Terminal or partial agent run persisted; emit once per terminal run transition.",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "required": true
+        },
+        "agent_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "social_media",
+            "developer",
+            "product_manager",
+            "sales_lead",
+            "other"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "step_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": false
+        },
+        "cost_usd": {
+          "type": "number",
+          "minimum": 0,
+          "required": false
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        },
+        "cost_status": {
+          "type": "string",
+          "required": false,
+          "enum": [
+            "reported",
+            "unavailable"
+          ]
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "model_invocation_completed",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "ai",
+      "source": "worker",
+      "trigger": "Invocation attempt finalized",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "required": true
+        },
+        "model_provider": {
+          "type": "string",
+          "required": true
+        },
+        "model_id": {
+          "type": "string",
+          "required": true
+        },
+        "prompt_version": {
+          "type": "string",
+          "required": true
+        },
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "required": false
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "required": false
+        },
+        "cost_usd": {
+          "type": "number",
+          "minimum": 0,
+          "required": false
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "cost_status": {
+          "type": "string",
+          "required": false,
+          "enum": [
+            "reported",
+            "unavailable"
+          ]
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "channel_installation_connected",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Verified new or existing installation bound to stable workspace agent instance.",
+      "properties": {
+        "installation_id": {
+          "type": "string",
+          "required": true
+        },
+        "destination_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "installation_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "new",
+            "migrated",
+            "reconnected"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Connect Slack without changing the agent ID or disconnecting web. Recheck same invariant for Telegram/SMS in M3.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "channel_installation_disconnected",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Workspace revokes a channel installation and future delivery/turn use.",
+      "properties": {
+        "installation_id": {
+          "type": "string",
+          "required": true
+        },
+        "destination_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Revoke one installation, verify canonical history and other eligible channels remain available and old channel events are denied.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "channel_identity_verified",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "An external identity is verified and bound to a current Cowork workspace member.",
+      "properties": {
+        "identity_link_id": {
+          "type": "string",
+          "required": true
+        },
+        "installation_id": {
+          "type": "string",
+          "required": true
+        },
+        "destination_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "verification_method": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "verified_slack_email",
+            "signed_in_link",
+            "one_time_challenge"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Verify member association with provider identity and reject arbitrary display name/email/phone claims. Ensure opaque local IDs only.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "channel_identity_revoked",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "External member identity binding removed by authorized action or member/installation revocation.",
+      "properties": {
+        "identity_link_id": {
+          "type": "string",
+          "required": true
+        },
+        "installation_id": {
+          "type": "string",
+          "required": true
+        },
+        "destination_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Revoked member can no longer receive protected transcript or perform tools; reverify to restore.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "conversation_created",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Canonical Cowork conversation created or first migrated with explicit audience.",
+      "properties": {
+        "audience_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "private_member",
+            "shared_team",
+            "guest_limited"
+          ]
+        },
+        "origin_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "web",
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "creation_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "new",
+            "migrated"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Existing thread preserves ID; new external thread creates one canonical conversation. Verify audience and replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "channel_linked",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Authorized conversation binding to an eligible external destination committed.",
+      "properties": {
+        "binding_id": {
+          "type": "string",
+          "required": true
+        },
+        "installation_id": {
+          "type": "string",
+          "required": true
+        },
+        "destination_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "audience_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "private_member",
+            "shared_team",
+            "guest_limited"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Link existing conversation to Slack, retain conversation ID, verify audience approval. M3 tests Telegram/SMS as well.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "channel_unlinked",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Binding revoked and future delivery/turn mapping disabled.",
+      "properties": {
+        "binding_id": {
+          "type": "string",
+          "required": true
+        },
+        "destination_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Unlink while pending delivery exists; verify delivery blocked and canonical record retained.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "conversation_message_accepted",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Human inbound message verified and committed with unique local message ID and canonical sequence. Only accepted authorized conversation messages emit this event.",
+      "properties": {
+        "message_id": {
+          "type": "string",
+          "required": true
+        },
+        "source_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "web",
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "sequence_number": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "audience_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "private_member",
+            "shared_team",
+            "guest_limited"
+          ]
+        },
+        "attachment_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Send duplicate webhook and simultaneous web/channel messages, assert one logical message per source event and monotonic sequence, no message text in analytics.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "conversation_message_deduplicated",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Duplicate inbound provider event detected; no new logical message or agent turn created.",
+      "properties": {
+        "message_id": {
+          "type": "string",
+          "required": true
+        },
+        "source_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "web",
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "duplicate_event",
+            "duplicate_message",
+            "bot_echo"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Replay one native event, verify the accepted message and turn counts do not increase. If no local message exists for a bot echo, use the existing delivery-associated local message where available; otherwise use operational counters only.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "conversation_access_blocked",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Inbound tool/turn, transcript read or outbound delivery blocked by identity/audience/access guard.",
+      "properties": {
+        "source_channel": {
+          "type": "string",
+          "required": false,
+          "enum": [
+            "web",
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "history_read",
+            "message_ingest",
+            "tool_access",
+            "turn_execute",
+            "delivery",
+            "binding",
+            "artifact_read"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "unverified_identity",
+            "workspace_mismatch",
+            "membership_revoked",
+            "audience_mismatch",
+            "installation_inactive",
+            "guest_restricted",
+            "external_shared_channel",
+            "binding_unavailable",
+            "other"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Attempt unknown identities, private history in team rooms, and revoked members. Unauthorized entity IDs are omitted; events must contain no foreign tenant identifiers. When no trusted workspace context is established, audit in restricted security logs without a tenant product event.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "conversation_turn_claimed",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Durable agent turn claimed for the canonical inbound message under per-conversation ordering.",
+      "properties": {
+        "turn_id": {
+          "type": "string",
+          "required": true
+        },
+        "message_id": {
+          "type": "string",
+          "required": true
+        },
+        "source_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "web",
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "sequence_number": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "attempt_number": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Claim from two workers and retry stale lease; ensure same logical turn ID and no overlapping committed result.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "conversation_turn_completed",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Logical turn outcome durably committed. Successful or partial turns reference the single persisted logical reply when one exists.",
+      "properties": {
+        "turn_id": {
+          "type": "string",
+          "required": true
+        },
+        "message_id": {
+          "type": "string",
+          "required": true
+        },
+        "reply_message_id": {
+          "type": "string",
+          "required": false
+        },
+        "status": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "succeeded",
+            "partial",
+            "blocked",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Crash after processing or delivery failure; retry uses same turn and reply identity, no extra reply generation or action side effect.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "cross_channel_conversation_continued",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Accepted human message in a canonical conversation follows a prior accepted human message from a different linked channel. Emit at most once per message transition.",
+      "properties": {
+        "message_id": {
+          "type": "string",
+          "required": true
+        },
+        "previous_message_id": {
+          "type": "string",
+          "required": true
+        },
+        "from_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "web",
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "to_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "web",
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "audience_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "private_member",
+            "shared_team",
+            "guest_limited"
+          ]
+        },
+        "elapsed_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Switch Slack→web and web→Slack in shared/private eligible conversation. Verify one event per channel transition and same conversation_id, excluding bot/outbound echoes.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "message_delivery_queued",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Unique outbox delivery record created for a committed canonical message and eligible linked external destination.",
+      "properties": {
+        "delivery_id": {
+          "type": "string",
+          "required": true
+        },
+        "message_id": {
+          "type": "string",
+          "required": true
+        },
+        "binding_id": {
+          "type": "string",
+          "required": true
+        },
+        "destination_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "message_kind": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "human",
+            "agent",
+            "system"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "One delivery per eligible destination; exclude source-channel echo and unlinked/private incompatible destinations.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "message_delivery_updated",
+      "schema_version": 2,
+      "milestone": "M2",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Persist delivery status transition or outbound attempt result; provider confirmation means adapter-specific accepted/delivered status, never read receipt.",
+      "properties": {
+        "delivery_id": {
+          "type": "string",
+          "required": true
+        },
+        "message_id": {
+          "type": "string",
+          "required": true
+        },
+        "binding_id": {
+          "type": "string",
+          "required": true
+        },
+        "destination_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        },
+        "attempt_number": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "sending",
+            "confirmed",
+            "retryable_failure",
+            "failed",
+            "unknown",
+            "blocked",
+            "cancelled"
+          ]
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Inject transient, ambiguous and permanent send failures; reconcile status without rerunning turn. Validate one logical delivery record and preserved message.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "sms_opt_in_changed",
+      "schema_version": 2,
+      "milestone": "M3",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Verified member SMS delivery consent granted or revoked, including provider opt-out event.",
+      "properties": {
+        "identity_link_id": {
+          "type": "string",
+          "required": true
+        },
+        "installation_id": {
+          "type": "string",
+          "required": true
+        },
+        "decision": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "granted",
+            "revoked"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Verify signed-in opt-in, provider opt-out and queued delivery suppression. No phone number or message text in product analytics.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "sms_conversation_selected",
+      "schema_version": 2,
+      "milestone": "M3",
+      "domain": "conversations",
+      "source": "server",
+      "trigger": "Verified member selects active authorized canonical conversation for inbound SMS.",
+      "properties": {
+        "identity_link_id": {
+          "type": "string",
+          "required": true
+        },
+        "binding_id": {
+          "type": "string",
+          "required": true
+        },
+        "selection_method": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "authenticated_link",
+            "verified_command",
+            "initial_binding"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Switch between eligible conversations; unknown sender or inaccessible conversation cannot bind.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "brand_created",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Brand committed",
+      "properties": {
+        "industry_category": {
+          "type": "string",
+          "required": true
+        },
+        "timezone": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "brand_profile_completed",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Essential profile first passes validation",
+      "properties": {
+        "profile_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "completion_pct": {
+          "type": "number",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "brand_profile_updated",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Profile revision committed",
+      "properties": {
+        "profile_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "changed_field_categories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "onboarding_step_viewed",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "onboarding",
+      "source": "client",
+      "trigger": "Step shown to user",
+      "properties": {
+        "step": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "agent",
+            "brand",
+            "objectives",
+            "accounts",
+            "policy",
+            "channels",
+            "assessment",
+            "plan"
+          ]
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "onboarding_step_submitted",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "onboarding",
+      "source": "client",
+      "trigger": "User submits step",
+      "properties": {
+        "step": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "agent",
+            "brand",
+            "objectives",
+            "accounts",
+            "policy",
+            "channels",
+            "assessment",
+            "plan"
+          ]
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "dashboard_viewed",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "onboarding",
+      "source": "client",
+      "trigger": "Dashboard rendered",
+      "properties": {
+        "dashboard_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "social_overview",
+            "content",
+            "calendar",
+            "approvals",
+            "analytics",
+            "inbox"
+          ]
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "research_run_completed",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "worker",
+      "trigger": "Research persisted with status",
+      "properties": {
+        "research_id": {
+          "type": "string",
+          "required": true
+        },
+        "source_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "opportunity_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "strategy_generated",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "worker",
+      "trigger": "Strategy proposal committed",
+      "properties": {
+        "strategy_id": {
+          "type": "string",
+          "required": true
+        },
+        "strategy_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "goal_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "pillar_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "calendar_generated",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "worker",
+      "trigger": "Calendar proposal committed",
+      "properties": {
+        "strategy_id": {
+          "type": "string",
+          "required": true
+        },
+        "plan_id": {
+          "type": "string",
+          "required": true
+        },
+        "variant_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "window_days": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "strategy_approved",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "server",
+      "trigger": "Authorized strategy approval committed",
+      "properties": {
+        "strategy_id": {
+          "type": "string",
+          "required": true
+        },
+        "strategy_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "strategy_rejected",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "server",
+      "trigger": "Authorized strategy rejection committed",
+      "properties": {
+        "strategy_id": {
+          "type": "string",
+          "required": true
+        },
+        "strategy_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "campaign_created",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "server",
+      "trigger": "Campaign committed",
+      "properties": {
+        "campaign_id": {
+          "type": "string",
+          "required": true
+        },
+        "goal_type": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "content_item_created",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "server",
+      "trigger": "Content brief committed",
+      "properties": {
+        "content_id": {
+          "type": "string",
+          "required": true
+        },
+        "campaign_id": {
+          "type": "string",
+          "required": false
+        },
+        "goal_type": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "variant_created",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "server",
+      "trigger": "Platform variant committed",
+      "properties": {
+        "content_id": {
+          "type": "string",
+          "required": true
+        },
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "format": {
+          "type": "string",
+          "required": true
+        },
+        "origin": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "revision_saved",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "server",
+      "trigger": "Material or minor revision committed",
+      "properties": {
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "revision_id": {
+          "type": "string",
+          "required": true
+        },
+        "revision_number": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "edit_class": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "asset_uploaded",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "strategy",
+      "source": "server",
+      "trigger": "Validated asset record committed",
+      "properties": {
+        "asset_id": {
+          "type": "string",
+          "required": true
+        },
+        "media_type": {
+          "type": "string",
+          "required": true
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "rights_status": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "generation_completed",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "ai",
+      "source": "worker",
+      "trigger": "Generation result saved or final failure",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "required": true
+        },
+        "variant_id": {
+          "type": "string",
+          "required": false
+        },
+        "media_type": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": false,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "cost_usd": {
+          "type": "number",
+          "minimum": 0,
+          "required": true
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "evaluation_completed",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "ai",
+      "source": "worker",
+      "trigger": "Evaluation result committed",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "required": false
+        },
+        "eval_suite_version": {
+          "type": "string",
+          "required": true
+        },
+        "check_type": {
+          "type": "string",
+          "required": true
+        },
+        "passed": {
+          "type": "boolean",
+          "required": true
+        },
+        "severity": {
+          "type": "string",
+          "required": true
+        },
+        "model_id": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "content_validation_completed",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "ai",
+      "source": "worker",
+      "trigger": "Validation findings committed for revision",
+      "properties": {
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "revision_id": {
+          "type": "string",
+          "required": true
+        },
+        "risk_tier": {
+          "type": "string",
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "reason_codes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "required": true
+        },
+        "policy_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "studio_opened",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "creative",
+      "source": "client",
+      "trigger": "Editor visible",
+      "properties": {
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "generation_requested",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "creative",
+      "source": "client",
+      "trigger": "User initiates generation",
+      "properties": {
+        "media_type": {
+          "type": "string",
+          "required": true
+        },
+        "entrypoint": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "preview_viewed",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "creative",
+      "source": "client",
+      "trigger": "User views platform preview",
+      "properties": {
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "revision_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "draft_exported",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "approvals",
+      "source": "server",
+      "trigger": "Manual export committed for the exact saved revision; never a confirmed publication.",
+      "properties": {
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "revision_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "format": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "social_agent_onboarded",
+      "schema_version": 2,
+      "milestone": "M4",
+      "domain": "onboarding",
+      "source": "server",
+      "trigger": "First essential Sofia brand setup passes validation and setup state is committed for the workspace agent.",
+      "properties": {
+        "profile_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "connected_resource_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "configured_channel_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "draft_only": {
+          "type": "boolean",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Complete setup with and without OAuth, resume and replay; count once per agent instance. Require real brand ID.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "automation_policy_changed",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Authorized workspace administrator commits a new brand/account policy version.",
+      "properties": {
+        "policy_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "mode": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "copilot",
+            "managed",
+            "paused",
+            "guarded_autopilot"
+          ]
+        },
+        "changed_rule_categories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "brand_paused",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Authorized pause committed",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "brand_resumed",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "identity",
+      "source": "server",
+      "trigger": "Authorized resume committed",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "approval_requested",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "approvals",
+      "source": "server",
+      "trigger": "Review request committed",
+      "properties": {
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "revision_id": {
+          "type": "string",
+          "required": true
+        },
+        "risk_tier": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "approval_decided",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "approvals",
+      "source": "server",
+      "trigger": "First or subsequent exact revision decision committed",
+      "properties": {
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "revision_id": {
+          "type": "string",
+          "required": true
+        },
+        "approval_id": {
+          "type": "string",
+          "required": true
+        },
+        "decision": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "approved",
+            "rejected",
+            "changes_requested",
+            "revoked"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": false
+        },
+        "edit_class": {
+          "type": "string",
+          "required": true
+        },
+        "review_duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "first_review": {
+          "type": "boolean",
+          "required": true
+        },
+        "approver_role": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "owner",
+            "administrator",
+            "designated_approver"
+          ]
+        },
+        "decision_channel": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "web",
+            "slack",
+            "telegram",
+            "sms"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "approval_invalidated",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "approvals",
+      "source": "server",
+      "trigger": "Approval revoked expired or invalidated",
+      "properties": {
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "approval_id": {
+          "type": "string",
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "variant_scheduled",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "approvals",
+      "source": "server",
+      "trigger": "Authorized scheduled operation committed",
+      "properties": {
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "revision_id": {
+          "type": "string",
+          "required": true
+        },
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "scheduled_at": {
+          "type": "string",
+          "required": true
+        },
+        "schedule_lead_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "publish_cancelled",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "approvals",
+      "source": "server",
+      "trigger": "Cancellation committed before dispatch or cancellation request recorded",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "cancel_stage": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "publish_operation_due",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "publishing",
+      "source": "worker",
+      "trigger": "Approved eligible scheduled operation reaches its intended UTC slot; durable due fact emits once per operation, including operations subsequently blocked by final gate.",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "scheduled_at": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "publish_dispatch_blocked",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "publishing",
+      "source": "worker",
+      "trigger": "Final policy gate blocks dispatch",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        },
+        "policy_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "publish_attempt_started",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "publishing",
+      "source": "worker",
+      "trigger": "Outbound attempt durably recorded",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "attempt_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "attempt_number": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "publish_attempt_finished",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "publishing",
+      "source": "worker",
+      "trigger": "Outbound attempt outcome durably recorded",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "attempt_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "publish_status_unknown",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "publishing",
+      "source": "worker",
+      "trigger": "Ambiguous response requires reconciliation",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "publish_reconciled",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "publishing",
+      "source": "worker",
+      "trigger": "Provider status lookup or authorized verification recorded",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "outcome": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "publish_confirmed",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "publishing",
+      "source": "worker",
+      "trigger": "Provider-confirmed real remote publication persisted; emit once per operation. Upload/draft handoff and optimistic provider acceptance are insufficient.",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "remote_post_ref": {
+          "type": "string",
+          "required": true,
+          "description": "Opaque local reference to restricted provider post record; never raw platform ID or URL."
+        },
+        "published_at": {
+          "type": "string",
+          "required": true
+        },
+        "scheduled_at": {
+          "type": "string",
+          "required": true
+        },
+        "late_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "publish_failed",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "publishing",
+      "source": "worker",
+      "trigger": "Operation reaches final known failure",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "error_code": {
+          "type": "string",
+          "required": true
+        },
+        "attempt_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "remote_post_removed",
+      "schema_version": 2,
+      "milestone": "M5",
+      "domain": "publishing",
+      "source": "worker",
+      "trigger": "Previously confirmed post observed removed",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "remote_post_ref": {
+          "type": "string",
+          "required": true,
+          "description": "Opaque local reference to restricted provider post record."
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "metrics_sync_started",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "worker",
+      "trigger": "Scheduled account sync claimed",
+      "properties": {
+        "sync_id": {
+          "type": "string",
+          "required": true
+        },
+        "account_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "sync_type": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "metrics_sync_finished",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "worker",
+      "trigger": "Sync outcome committed",
+      "properties": {
+        "sync_id": {
+          "type": "string",
+          "required": true
+        },
+        "account_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "observation_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "eligible_object_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "covered_object_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "source_lag_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "required": false
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "metric_mapping_missing",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "worker",
+      "trigger": "Unmapped provider metric quarantined",
+      "properties": {
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "metric_key": {
+          "type": "string",
+          "required": true
+        },
+        "api_version": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "post_metrics_first_available",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "worker",
+      "trigger": "First supported eligible post observation committed",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "age_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "weekly_report_generated",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "worker",
+      "trigger": "Versioned report committed",
+      "properties": {
+        "report_id": {
+          "type": "string",
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        },
+        "coverage_pct": {
+          "type": "number",
+          "minimum": 0,
+          "required": true
+        },
+        "fact_count": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "window_start": {
+          "type": "string",
+          "required": true
+        },
+        "window_end": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "insight_generated",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "worker",
+      "trigger": "Evidence-backed insight committed",
+      "properties": {
+        "insight_id": {
+          "type": "string",
+          "required": true
+        },
+        "goal_type": {
+          "type": "string",
+          "required": true
+        },
+        "confidence_tier": {
+          "type": "string",
+          "required": true
+        },
+        "sample_size": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "coverage_pct": {
+          "type": "number",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "experiment_evaluated",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "worker",
+      "trigger": "Experiment result committed",
+      "properties": {
+        "experiment_id": {
+          "type": "string",
+          "required": true
+        },
+        "result": {
+          "type": "string",
+          "required": true
+        },
+        "sample_size": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "comparison_type": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "insight_decided",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "server",
+      "trigger": "User accepts dismisses or defers insight",
+      "properties": {
+        "insight_id": {
+          "type": "string",
+          "required": true
+        },
+        "decision": {
+          "type": "string",
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "insight_implemented",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "server",
+      "trigger": "Accepted change linked to new plan or revision",
+      "properties": {
+        "insight_id": {
+          "type": "string",
+          "required": true
+        },
+        "strategy_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "experiment_created",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "server",
+      "trigger": "Experiment definition committed",
+      "properties": {
+        "experiment_id": {
+          "type": "string",
+          "required": true
+        },
+        "primary_metric": {
+          "type": "string",
+          "required": true
+        },
+        "comparison_type": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "time_saved_survey_submitted",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "server",
+      "trigger": "Pilot follow-up or baseline survey stored",
+      "properties": {
+        "survey_stage": {
+          "type": "string",
+          "required": true
+        },
+        "weekly_minutes": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "analytics_viewed",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "client",
+      "trigger": "Analytics page rendered",
+      "properties": {
+        "view_type": {
+          "type": "string",
+          "required": true
+        },
+        "range_days": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "report_viewed",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "client",
+      "trigger": "Report page opened",
+      "properties": {
+        "report_id": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "report_export_requested",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "client",
+      "trigger": "User requests report export",
+      "properties": {
+        "report_id": {
+          "type": "string",
+          "required": true
+        },
+        "format": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "brand_scoped": true
+    },
+    {
+      "name": "insight_viewed",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "analytics",
+      "source": "client",
+      "trigger": "Insight detail opened",
+      "properties": {
+        "insight_id": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "social_task_run_claimed",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "social_operations",
+      "source": "worker",
+      "trigger": "Scheduled Sofia read/draft/report task occurrence durably claimed with a saved brief and current authorization context.",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "required": true
+        },
+        "task_run_id": {
+          "type": "string",
+          "required": true
+        },
+        "run_type": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "account_sync",
+            "research",
+            "draft_plan",
+            "weekly_report",
+            "other"
+          ]
+        },
+        "scheduled": {
+          "type": "boolean",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Close browser; recurring run claims only once, and rechecks current grant before tool dispatch.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "social_task_run_finished",
+      "schema_version": 2,
+      "milestone": "M6",
+      "domain": "social_operations",
+      "source": "worker",
+      "trigger": "Scheduled Sofia task result persisted with actual outcome and references.",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "required": true
+        },
+        "task_run_id": {
+          "type": "string",
+          "required": true
+        },
+        "status": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "succeeded",
+            "partial",
+            "blocked",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "error_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Revoke grant or force transient provider failure and verify truthful task result, no optimistic successful event.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "inbox_thread_received",
+      "schema_version": 2,
+      "milestone": "M7",
+      "domain": "community",
+      "source": "worker",
+      "trigger": "New eligible provider thread stored",
+      "properties": {
+        "thread_id": {
+          "type": "string",
+          "required": true,
+          "description": "Local social customer inbox thread ID, independent of canonical team conversation_id."
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "entry_type": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "inbox_classified",
+      "schema_version": 2,
+      "milestone": "M7",
+      "domain": "community",
+      "source": "worker",
+      "trigger": "Classification stored",
+      "properties": {
+        "thread_id": {
+          "type": "string",
+          "required": true,
+          "description": "Local social customer inbox thread ID, independent of canonical team conversation_id."
+        },
+        "category": {
+          "type": "string",
+          "required": true
+        },
+        "confidence_tier": {
+          "type": "string",
+          "required": true
+        },
+        "requires_response": {
+          "type": "boolean",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "reply_draft_created",
+      "schema_version": 2,
+      "milestone": "M7",
+      "domain": "community",
+      "source": "worker",
+      "trigger": "Suggested reply persisted",
+      "properties": {
+        "thread_id": {
+          "type": "string",
+          "required": true,
+          "description": "Local social customer inbox thread ID, independent of canonical team conversation_id."
+        },
+        "reply_id": {
+          "type": "string",
+          "required": true
+        },
+        "risk_tier": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "reply_confirmed",
+      "schema_version": 2,
+      "milestone": "M7",
+      "domain": "community",
+      "source": "worker",
+      "trigger": "Provider confirms approved reply",
+      "properties": {
+        "thread_id": {
+          "type": "string",
+          "required": true,
+          "description": "Local social customer inbox thread ID, independent of canonical team conversation_id."
+        },
+        "reply_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "response_age_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "reply_failed",
+      "schema_version": 2,
+      "milestone": "M7",
+      "domain": "community",
+      "source": "worker",
+      "trigger": "Known final reply failure",
+      "properties": {
+        "thread_id": {
+          "type": "string",
+          "required": true,
+          "description": "Local social customer inbox thread ID, independent of canonical team conversation_id."
+        },
+        "reply_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        },
+        "error_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "reply_reviewed",
+      "schema_version": 2,
+      "milestone": "M7",
+      "domain": "community",
+      "source": "server",
+      "trigger": "Human reply decision saved",
+      "properties": {
+        "thread_id": {
+          "type": "string",
+          "required": true,
+          "description": "Local social customer inbox thread ID, independent of canonical team conversation_id."
+        },
+        "reply_id": {
+          "type": "string",
+          "required": true
+        },
+        "decision": {
+          "type": "string",
+          "required": true
+        },
+        "edit_class": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "inbox_escalated",
+      "schema_version": 2,
+      "milestone": "M7",
+      "domain": "community",
+      "source": "server",
+      "trigger": "Escalation case committed",
+      "properties": {
+        "thread_id": {
+          "type": "string",
+          "required": true,
+          "description": "Local social customer inbox thread ID, independent of canonical team conversation_id."
+        },
+        "case_id": {
+          "type": "string",
+          "required": true
+        },
+        "category": {
+          "type": "string",
+          "required": true
+        },
+        "severity": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "inbox_resolved",
+      "schema_version": 2,
+      "milestone": "M7",
+      "domain": "community",
+      "source": "server",
+      "trigger": "Thread marked resolved",
+      "properties": {
+        "thread_id": {
+          "type": "string",
+          "required": true,
+          "description": "Local social customer inbox thread ID, independent of canonical team conversation_id."
+        },
+        "resolution_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "landing_viewed",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "acquisition",
+      "source": "client",
+      "trigger": "Consented eligible landing page view",
+      "properties": {
+        "route": {
+          "type": "string",
+          "required": true
+        },
+        "utm_source": {
+          "type": "string",
+          "required": false
+        },
+        "utm_medium": {
+          "type": "string",
+          "required": false
+        },
+        "utm_campaign": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "brand_scoped": false
+    },
+    {
+      "name": "signup_started",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "acquisition",
+      "source": "client",
+      "trigger": "User starts signup",
+      "properties": {
+        "entrypoint": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "frontend",
+      "delivery": "best_effort_consent_aware",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "brand_scoped": false
+    },
+    {
+      "name": "tracking_link_created",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "community",
+      "source": "server",
+      "trigger": "Validated tracked link committed",
+      "properties": {
+        "link_id": {
+          "type": "string",
+          "required": true
+        },
+        "campaign_id": {
+          "type": "string",
+          "required": true
+        },
+        "variant_id": {
+          "type": "string",
+          "required": true
+        },
+        "platform": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "instagram",
+            "facebook",
+            "tiktok",
+            "linkedin"
+          ]
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "conversion_received",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "community",
+      "source": "server",
+      "trigger": "Verified deduplicated first-party conversion stored; no visitor identifier in product event",
+      "properties": {
+        "conversion_ref": {
+          "type": "string",
+          "required": true
+        },
+        "conversion_type": {
+          "type": "string",
+          "required": true
+        },
+        "attribution_status": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "attribution_computed",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "community",
+      "source": "server",
+      "trigger": "Attribution finalized or corrected; detailed money remains in restricted facts",
+      "properties": {
+        "conversion_ref": {
+          "type": "string",
+          "required": true
+        },
+        "attribution_model": {
+          "type": "string",
+          "required": true
+        },
+        "window_days": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "attribution_status": {
+          "type": "string",
+          "required": true
+        },
+        "variant_id": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "trial_started",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "billing",
+      "source": "server",
+      "trigger": "Trial entitlement committed",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "brand_scoped": false
+    },
+    {
+      "name": "subscription_activated",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "billing",
+      "source": "server",
+      "trigger": "Verified billing event committed",
+      "properties": {
+        "subscription_ref": {
+          "type": "string",
+          "required": true
+        },
+        "plan_id": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "brand_scoped": false
+    },
+    {
+      "name": "subscription_changed",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "billing",
+      "source": "server",
+      "trigger": "Plan change committed",
+      "properties": {
+        "subscription_ref": {
+          "type": "string",
+          "required": true
+        },
+        "old_plan_id": {
+          "type": "string",
+          "required": true
+        },
+        "new_plan_id": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "brand_scoped": false
+    },
+    {
+      "name": "subscription_cancelled",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "billing",
+      "source": "server",
+      "trigger": "Entitlement cancellation committed",
+      "properties": {
+        "subscription_ref": {
+          "type": "string",
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "brand_scoped": false
+    },
+    {
+      "name": "usage_reserved",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "billing",
+      "source": "server",
+      "trigger": "Atomic budget reservation created",
+      "properties": {
+        "reservation_id": {
+          "type": "string",
+          "required": true
+        },
+        "usage_type": {
+          "type": "string",
+          "required": true
+        },
+        "units": {
+          "type": "number",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "usage_committed",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "billing",
+      "source": "server",
+      "trigger": "Reservation finalized",
+      "properties": {
+        "reservation_id": {
+          "type": "string",
+          "required": true
+        },
+        "usage_type": {
+          "type": "string",
+          "required": true
+        },
+        "units": {
+          "type": "number",
+          "minimum": 0,
+          "required": true
+        },
+        "cost_usd": {
+          "type": "number",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "usage_released",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "billing",
+      "source": "server",
+      "trigger": "Unused reservation released",
+      "properties": {
+        "reservation_id": {
+          "type": "string",
+          "required": true
+        },
+        "usage_type": {
+          "type": "string",
+          "required": true
+        },
+        "units": {
+          "type": "number",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "quota_exceeded",
+      "schema_version": 2,
+      "milestone": "M8",
+      "domain": "billing",
+      "source": "server",
+      "trigger": "Operation blocked by entitlement limit",
+      "properties": {
+        "usage_type": {
+          "type": "string",
+          "required": true
+        },
+        "plan_id": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "backend",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": false,
+      "optional": false
+    },
+    {
+      "name": "autopilot_action_evaluated",
+      "schema_version": 2,
+      "milestone": "M9",
+      "domain": "automation",
+      "source": "worker",
+      "trigger": "Deterministic execution gate evaluates allowed automated action",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "action_type": {
+          "type": "string",
+          "required": true
+        },
+        "policy_version": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        },
+        "decision": {
+          "type": "string",
+          "required": true
+        },
+        "reason_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "brand_scoped": true,
+      "optional": false
+    },
+    {
+      "name": "ad_action_confirmed",
+      "schema_version": 2,
+      "milestone": "M9",
+      "domain": "automation",
+      "source": "worker",
+      "trigger": "Authorized provider ad action confirmed",
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "required": true
+        },
+        "campaign_id": {
+          "type": "string",
+          "required": true
+        },
+        "action_type": {
+          "type": "string",
+          "required": true
+        },
+        "currency": {
+          "type": "string",
+          "required": true
+        },
+        "approved_cap_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "required": true
+        }
+      },
+      "owner": "platform/data",
+      "delivery": "transactional_outbox_or_durable_job_record",
+      "dedupe_key": "event_id",
+      "qa": "Execute trigger in test environment; assert event schema, entity IDs, trigger count, and dedupe under replay.",
+      "optional": true,
+      "brand_scoped": true
+    }
+  ],
+  "kpis": [
+    {
+      "key": "critical_incidents",
+      "milestone": "M1",
+      "grain": "incident",
+      "definition": "Distinct confirmed critical incidents by workspace and incident class; count unresolved separately. Include connection and cross-audience incidents from M1/M2 onward.",
+      "inputs": [
+        "safety_incident_opened",
+        "safety_incident_resolved"
+      ],
+      "cadence": "daily",
+      "target": "0 unauthorized connection access, cross-tenant/audience exposure, public publication/reply or spend and unintended duplicate publication",
+      "optional": false
+    },
+    {
+      "key": "event_delivery_quality",
+      "milestone": "M1",
+      "grain": "event",
+      "definition": "Valid deduped product events within 15min / expected authoritative events from outbox, by environment and event version",
+      "inputs": [
+        "data_quality_check_completed",
+        "event_delivery_failed"
+      ],
+      "cadence": "daily",
+      "target": ">=99.5%",
+      "optional": false
+    },
+    {
+      "key": "verified_connection_completion",
+      "milestone": "M1",
+      "grain": "connection attempt",
+      "definition": "Distinct valid connection attempts with integration_connected within 30 minutes of start / distinct initiated valid attempts fully observed 30 minutes, including abandoned and failed attempts. Segment by platform, account type when known, managed/custom and reconnect. Resource selection/grant completion is a separate funnel.",
+      "inputs": [
+        "integration_connect_started",
+        "integration_connected",
+        "integration_connect_failed"
+      ],
+      "cadence": "daily",
+      "target": "baseline per provider",
+      "optional": false
+    },
+    {
+      "key": "authorized_social_read_success",
+      "milestone": "M1",
+      "grain": "read operation",
+      "definition": "Distinct provider-dispatched successful typed reads / distinct finalized provider-dispatched typed reads (success, partial and failure). Display partial separately and pre-dispatch blocked counts from social_action_blocked. Use local resource ID and operation category.",
+      "inputs": [
+        "social_read_completed",
+        "social_action_blocked"
+      ],
+      "cadence": "daily",
+      "target": "baseline per verified provider capability",
+      "optional": false
+    },
+    {
+      "key": "agent_run_success",
+      "milestone": "M2",
+      "grain": "run",
+      "definition": "Succeeded runs / eligible terminal runs, excluding cancelled from the eligible denominator and displaying cancelled and partial separately; segment by role, trigger, channel, model/workflow version.",
+      "inputs": [
+        "agent_run_finished"
+      ],
+      "cadence": "daily",
+      "target": "baseline",
+      "optional": false
+    },
+    {
+      "key": "cross_channel_continuation_7d",
+      "milestone": "M2",
+      "grain": "conversation",
+      "definition": "Eligible shared or private canonical conversations with at least two authorized channels available as of first accepted human message and a second distinct channel used within seven days / mature eligible canonical conversation cohort fully observed seven days. Use canonical message and binding records; exclude bot echoes and outbound delivery events. Report source/destination channel pair and audience type.",
+      "inputs": [
+        "conversation_created",
+        "channel_linked",
+        "channel_unlinked",
+        "conversation_message_accepted",
+        "cross_channel_conversation_continued"
+      ],
+      "cadence": "weekly",
+      "target": "baseline",
+      "optional": false
+    },
+    {
+      "key": "linked_message_delivery_5m",
+      "milestone": "M2",
+      "grain": "delivery",
+      "definition": "Confirmed destination-specific delivery within five minutes of initial enqueue / distinct queued eligible delivery records matured five minutes. Exclude explicitly unlinked/cancelled destinations before first send; unknown/failed deliveries remain in denominator and are shown separately. Use adapter-specific documented confirmation semantics.",
+      "inputs": [
+        "message_delivery_queued",
+        "message_delivery_updated"
+      ],
+      "cadence": "daily",
+      "target": ">=99% beta hypothesis",
+      "optional": false
+    },
+    {
+      "key": "duplicate_agent_turns",
+      "milestone": "M2",
+      "grain": "inbound message",
+      "definition": "Count accepted canonical inbound message IDs having more than one committed logical assistant turn/reply across durable turn and transcript records. Distinguish legitimate separate inputs from retries, use data quality reconciliation to detect duplicates that event dedupe could hide.",
+      "inputs": [
+        "conversation_message_accepted",
+        "conversation_turn_claimed",
+        "conversation_turn_completed",
+        "data_quality_check_completed"
+      ],
+      "cadence": "daily",
+      "target": "0",
+      "optional": false
+    },
+    {
+      "key": "draft_only_active_workspaces",
+      "milestone": "M4",
+      "grain": "workspace/week",
+      "definition": "Distinct production Sofia workspaces with >=1 committed strategy proposal, calendar or platform variant during UTC ISO week and no real provider-confirmed publication that week. Before M5, publication is unavailable and all draft workspaces are reported as draft-capable. Segment connected and draft-only coverage.",
+      "inputs": [
+        "strategy_generated",
+        "calendar_generated",
+        "variant_created"
+      ],
+      "cadence": "weekly",
+      "target": "baseline; join publish operation facts when M5 is live",
+      "optional": false
+    },
+    {
+      "key": "activation_7d",
+      "milestone": "M5",
+      "grain": "workspace",
+      "definition": "New eligible Sofia workspaces that complete essential brand setup, hold a verified active resource and Sofia grant, approve strategy and confirm one real publication within 7 days of first social_agent_enabled / eligible new Sofia workspace cohort fully observed 7 days. Define eligibility at enrollment from supported publishing capability; disclose blocked/draft-only cohorts separately. Pre-existing grant may satisfy connection prerequisite when verified active during activation.",
+      "inputs": [
+        "social_agent_enabled",
+        "social_agent_onboarded",
+        "integration_connected",
+        "social_resource_selected",
+        "social_grant_changed",
+        "strategy_approved",
+        "publish_confirmed",
+        "social_capability_verified"
+      ],
+      "cadence": "daily",
+      "target": ">=60% hypothesis",
+      "optional": false
+    },
+    {
+      "key": "first_publish_latency",
+      "milestone": "M5",
+      "grain": "workspace",
+      "definition": "Median and p90 elapsed time from first social_agent_enabled enrollment in eligible workspace to earliest publish_confirmed; report censored/no-publish and draft-only cohorts separately.",
+      "inputs": [
+        "social_agent_enabled",
+        "publish_confirmed"
+      ],
+      "cadence": "daily",
+      "target": "baseline",
+      "optional": false
+    },
+    {
+      "key": "accepted_without_material_edit",
+      "milestone": "M5",
+      "grain": "variant",
+      "definition": "Distinct first-reviewed generated variants approved with no material edit / distinct first-reviewed generated variants; join originating revision and deterministic diff classification",
+      "inputs": [
+        "generation_completed",
+        "approval_decided",
+        "revision_saved"
+      ],
+      "cadence": "weekly",
+      "target": ">=65%",
+      "optional": false
+    },
+    {
+      "key": "publish_success",
+      "milestone": "M5",
+      "grain": "operation",
+      "definition": "Confirmed eligible due operations / distinct eligible due operations matured past scheduled time plus a 24-hour reconciliation window; exclude cancellations committed before due. Unknown outcomes count as not yet successful and are shown separately. Report by platform and retain outage classifications.",
+      "inputs": [
+        "publish_operation_due",
+        "publish_confirmed",
+        "publish_failed",
+        "publish_status_unknown",
+        "publish_cancelled"
+      ],
+      "cadence": "daily",
+      "target": ">=98%",
+      "optional": false
+    },
+    {
+      "key": "publish_on_time",
+      "milestone": "M5",
+      "grain": "operation",
+      "definition": "Eligible matured due operations confirmed by scheduled_at + 10 minutes / all distinct eligible matured due operations with same 24-hour reconciliation window; exclude cancellations before due; use actual provider publication time.",
+      "inputs": [
+        "publish_operation_due",
+        "publish_confirmed",
+        "publish_cancelled"
+      ],
+      "cadence": "daily",
+      "target": ">=95%",
+      "optional": false
+    },
+    {
+      "key": "duplicate_publication",
+      "milestone": "M5",
+      "grain": "operation",
+      "definition": "Count publish operations with more than one unintended confirmed remote post, verified by provider mapping/reconciliation and incident records, not only deduplicated publish events.",
+      "inputs": [
+        "publish_confirmed",
+        "publish_reconciled",
+        "safety_incident_opened"
+      ],
+      "cadence": "daily",
+      "target": "0",
+      "optional": false
+    },
+    {
+      "key": "cost_per_confirmed_post",
+      "milestone": "M5",
+      "grain": "workspace/month",
+      "definition": "Attributed direct AI/media/connector costs for content and publishing pipeline including failed attempts / confirmed posts in same reported period. Use an operation-correlated cost ledger and deduplicate nested model/generation/tool costs; disclose unmeasured provider costs and cross-period lag.",
+      "inputs": [
+        "model_invocation_completed",
+        "generation_completed",
+        "tool_call_completed",
+        "publish_confirmed"
+      ],
+      "cadence": "weekly",
+      "target": "baseline; complete ledger in M8",
+      "optional": false
+    },
+    {
+      "key": "weekly_successful_managed_workspaces",
+      "milestone": "M6",
+      "grain": "workspace/week",
+      "definition": "Distinct production Cowork workspaces with >=1 provider-confirmed organic publication in the UTC ISO week by actual published_at and no unresolved critical safety incident for that workspace during that week. Use operation and incident records; exclude staff tests, sandbox, and unverified/manual/draft handoffs; count each workspace once.",
+      "inputs": [
+        "publish_confirmed",
+        "safety_incident_opened",
+        "safety_incident_resolved"
+      ],
+      "cadence": "weekly",
+      "target": "North star; baseline in pilot",
+      "optional": false
+    },
+    {
+      "key": "metrics_coverage_48h",
+      "milestone": "M6",
+      "grain": "post",
+      "definition": "Eligible confirmed posts aged >=48h with first supported observation by publication+48h / all eligible confirmed posts aged >=48h",
+      "inputs": [
+        "publish_confirmed",
+        "post_metrics_first_available"
+      ],
+      "cadence": "daily",
+      "target": ">=90%",
+      "optional": false
+    },
+    {
+      "key": "week4_retention",
+      "milestone": "M6",
+      "grain": "workspace",
+      "definition": "Eligible activated Cowork workspace cohort with a successful managed week during days 21–27 after first activation / activated eligible workspaces fully observed through day 28. Apply the same provider-confirmed publication and incident criteria to that relative week.",
+      "inputs": [
+        "social_agent_enabled",
+        "social_agent_onboarded",
+        "strategy_approved",
+        "social_grant_changed",
+        "publish_confirmed",
+        "safety_incident_opened",
+        "safety_incident_resolved"
+      ],
+      "cadence": "weekly",
+      "target": ">=50%",
+      "optional": false
+    },
+    {
+      "key": "weekly_minutes_saved",
+      "milestone": "M6",
+      "grain": "workspace",
+      "definition": "Median paired baseline weekly minutes minus week-four follow-up weekly minutes for responding workspace marketing leads; show eligible cohort and response rate.",
+      "inputs": [
+        "time_saved_survey_submitted"
+      ],
+      "cadence": "weekly",
+      "target": ">=180 min",
+      "optional": false
+    },
+    {
+      "key": "insight_adoption",
+      "milestone": "M6",
+      "grain": "insight",
+      "definition": "Unique generated insights implemented / unique eligible generated insights with sufficient review window; show viewed and accepted steps",
+      "inputs": [
+        "insight_generated",
+        "insight_viewed",
+        "insight_decided",
+        "insight_implemented"
+      ],
+      "cadence": "weekly",
+      "target": "baseline",
+      "optional": false
+    },
+    {
+      "key": "scheduled_social_run_success",
+      "milestone": "M6",
+      "grain": "task run",
+      "definition": "Succeeded verified recurring Sofia task occurrences / all terminal claimed recurring Sofia task occurrences; report partial, blocked and cancelled separately and by run type.",
+      "inputs": [
+        "social_task_run_claimed",
+        "social_task_run_finished"
+      ],
+      "cadence": "daily",
+      "target": "baseline",
+      "optional": false
+    },
+    {
+      "key": "reply_sla",
+      "milestone": "M7",
+      "grain": "thread",
+      "definition": "Median and p90 first confirmed response age; percentage responded within SLA among matured eligible non-spam threads requiring response",
+      "inputs": [
+        "inbox_thread_received",
+        "inbox_classified",
+        "reply_confirmed"
+      ],
+      "cadence": "daily",
+      "target": "Baseline per workspace/brand",
+      "optional": false
+    },
+    {
+      "key": "trial_conversion_30d",
+      "milestone": "M8",
+      "grain": "workspace",
+      "definition": "Distinct trial workspaces with paid activation within 30d / trial cohorts fully observed 30d",
+      "inputs": [
+        "trial_started",
+        "subscription_activated"
+      ],
+      "cadence": "weekly",
+      "target": "Optional, only if Cowork has a measured trial entitlement; baseline",
+      "optional": true
+    },
+    {
+      "key": "direct_gross_margin",
+      "milestone": "M8",
+      "grain": "workspace/month",
+      "definition": "Net subscription revenue minus direct AI/media/API/storage/payment costs divided by net subscription revenue; use billing and restricted cost facts; exclude zero revenue denominator",
+      "inputs": [
+        "subscription_activated",
+        "usage_committed"
+      ],
+      "cadence": "monthly",
+      "target": "Optional mature target >=70%, only when revenue and direct costs can be allocated",
+      "optional": true
+    }
+  ],
+  "customer_metrics": {
+    "source_of_truth": "PostgreSQL provider_metric_observations + versioned metric_facts + first-party attribution facts when enabled; provider observations acquired through authorized Composio resource connectors independent of product event sink.",
+    "snapshot_fields": [
+      "workspace_id",
+      "brand_id",
+      "provider",
+      "account_id",
+      "remote_object_id",
+      "source_metric_name",
+      "aggregation_kind",
+      "unit",
+      "interval_start",
+      "interval_end",
+      "observed_at",
+      "source_timezone",
+      "api_version",
+      "mapping_version",
+      "value",
+      "coverage_status",
+      "correction_version",
+      "connector",
+      "source_tool",
+      "sync_id"
+    ],
+    "metric_keys": [
+      "published_posts",
+      "impressions",
+      "reach",
+      "views",
+      "standard_engagements",
+      "provider_engagements",
+      "engagement_rate_impressions",
+      "engagement_rate_reach",
+      "followers",
+      "net_followers",
+      "follower_growth_rate",
+      "provider_link_clicks",
+      "tracked_click_sessions",
+      "ctr",
+      "watch_seconds",
+      "average_watch_duration",
+      "completion_rate",
+      "qualified_leads",
+      "purchases",
+      "attributed_revenue",
+      "conversion_rate",
+      "paid_spend",
+      "cost_per_lead",
+      "roas",
+      "first_response_seconds",
+      "response_rate",
+      "coverage"
+    ],
+    "rules": [
+      "Preserve unavailable as null; do not coerce to zero.",
+      "Never sum cumulative snapshots; interval sums require same semantics and no overlap.",
+      "Compute ratios with matching scope and denominator; avoid cross-platform unique reach sums.",
+      "Record first-party attribution model and window; keep platform-attributed and owned outcomes separate.",
+      "Account IDs are local resource IDs. Provider remote object IDs and raw payloads remain in restricted domain storage, never product analytics.",
+      "Metric support is capability- and account-specific; record unavailable, stale, permission_denied and partial coverage explicitly. On-demand social reads may report supported current statistics before M6 persistent sync and normalization.",
+      "Use provider-confirmed actual publication time for post age and reconciliation. Observe account daily and eligible posts at +1h/+24h/+72h/+7d/+30d when quotas and permissions permit; backfill bounded correction windows.",
+      "All customer metrics and derived report facts are workspace/brand-scoped and auditably linked to observations and mappings. Track same-age post cohorts, source time zones, numerator/denominator and coverage; distinguish observed relationships from causal hypotheses."
+    ]
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "Composio and workspace-owned social access",
+      "depends_on": [],
+      "required_events": [
+        "integration_connect_started",
+        "integration_connected",
+        "integration_connect_failed",
+        "integration_reauth_required",
+        "integration_disconnected",
+        "tool_call_completed",
+        "safety_incident_opened",
+        "safety_incident_resolved",
+        "data_quality_check_completed",
+        "event_delivery_failed",
+        "social_agent_enabled",
+        "social_resource_selected",
+        "social_grant_changed",
+        "social_capability_verified",
+        "social_resource_disconnected",
+        "social_read_completed",
+        "social_action_blocked",
+        "legacy_social_connection_migrated",
+        "social_resource_discovery_finished",
+        "integration_cleanup_finished"
+      ],
+      "optional_events": [
+        "signup_completed",
+        "workspace_created",
+        "member_invited",
+        "membership_accepted"
+      ],
+      "funnel": "connection_start → verified_connection → resource_discovery → resource_selected → social_grant → first_successful_read",
+      "release_gate": "All four connectors implemented and tested: verify each allowed resource read with a live authorized account; document capability blockers as pending and enable only verified paths. Connection lifecycle, selected-resource grant, actual read and auth failures reconcile with persisted state; old Meta and other connector regressions pass; no cross-tenant or unauthorized provider dispatch."
+    },
+    {
+      "id": "M2",
+      "title": "Canonical conversations, web and Slack",
+      "depends_on": [],
+      "required_events": [
+        "agent_run_started",
+        "agent_step_completed",
+        "agent_run_waiting",
+        "agent_run_finished",
+        "model_invocation_completed",
+        "channel_installation_connected",
+        "channel_installation_disconnected",
+        "channel_identity_verified",
+        "channel_identity_revoked",
+        "conversation_created",
+        "channel_linked",
+        "channel_unlinked",
+        "conversation_message_accepted",
+        "conversation_message_deduplicated",
+        "conversation_access_blocked",
+        "conversation_turn_claimed",
+        "conversation_turn_completed",
+        "cross_channel_conversation_continued",
+        "message_delivery_queued",
+        "message_delivery_updated"
+      ],
+      "optional_events": [],
+      "funnel": "installation_connected → identity_verified → channel_linked → accepted_message → cross_channel_continuation → delivery_confirmed",
+      "release_gate": "Canonically linked web/Slack conversations and multi-installation agent identity, current member permissions, private/shared audiences, unique messages/turns, durable outbound delivery and recovery verified. Social read grant parity requires M1.6 before exit.",
+      "parallel_with": [
+        "M1"
+      ],
+      "exit_dependencies": [
+        "M1.6 (verified shared social authorization context)"
+      ]
+    },
+    {
+      "id": "M3",
+      "title": "Telegram and SMS continuity",
+      "depends_on": [
+        "M2"
+      ],
+      "required_events": [
+        "sms_opt_in_changed",
+        "sms_conversation_selected"
+      ],
+      "optional_events": [],
+      "funnel": "identity_verified → channel_linked → active_conversation_selected_if_SMS → accepted_message → confirmed_delivery",
+      "release_gate": "Verified Telegram and SMS identities, opt-in/out and eligible conversation binding; four-channel continuity and delivery tests; shared event contracts emit with Telegram/SMS platform values; no unauthorized audience exposure.",
+      "reused_event_contracts": [
+        "channel_installation_connected",
+        "channel_installation_disconnected",
+        "channel_identity_verified",
+        "channel_identity_revoked",
+        "conversation_created",
+        "channel_linked",
+        "channel_unlinked",
+        "conversation_message_accepted",
+        "conversation_message_deduplicated",
+        "conversation_access_blocked",
+        "conversation_turn_claimed",
+        "conversation_turn_completed",
+        "cross_channel_conversation_continued",
+        "message_delivery_queued",
+        "message_delivery_updated"
+      ]
+    },
+    {
+      "id": "M4",
+      "title": "Sofia onboarding, strategy and content drafts",
+      "depends_on": [
+        "M1",
+        "M2"
+      ],
+      "required_events": [
+        "brand_created",
+        "brand_profile_completed",
+        "brand_profile_updated",
+        "onboarding_step_viewed",
+        "onboarding_step_submitted",
+        "dashboard_viewed",
+        "research_run_completed",
+        "strategy_generated",
+        "calendar_generated",
+        "strategy_approved",
+        "strategy_rejected",
+        "campaign_created",
+        "content_item_created",
+        "variant_created",
+        "revision_saved",
+        "asset_uploaded",
+        "generation_completed",
+        "evaluation_completed",
+        "content_validation_completed",
+        "studio_opened",
+        "generation_requested",
+        "preview_viewed",
+        "draft_exported",
+        "social_agent_onboarded"
+      ],
+      "optional_events": [],
+      "funnel": "social_agent_enabled → brand_profile_completed → social_agent_onboarded → strategy_generated → calendar_generated → variant_created",
+      "release_gate": "Existing/new workspace onboarding, real brand profile, initial assessment, strategy/calendar and versioned drafts; source/asset isolation and draft-only acceptance. Instrument generation, quality and cost. M3 enables full-channel parity.",
+      "optional_full_channel_dependency": "M3"
+    },
+    {
+      "id": "M5",
+      "title": "Exact approvals and reliable publishing",
+      "depends_on": [
+        "M4"
+      ],
+      "required_events": [
+        "automation_policy_changed",
+        "brand_paused",
+        "brand_resumed",
+        "approval_requested",
+        "approval_decided",
+        "approval_invalidated",
+        "variant_scheduled",
+        "publish_cancelled",
+        "publish_operation_due",
+        "publish_dispatch_blocked",
+        "publish_attempt_started",
+        "publish_attempt_finished",
+        "publish_status_unknown",
+        "publish_reconciled",
+        "publish_confirmed",
+        "publish_failed",
+        "remote_post_removed"
+      ],
+      "optional_events": [],
+      "funnel": "approval_requested → approval_decided → variant_scheduled → publish_operation_due → publish_confirmed",
+      "release_gate": "Exact payload approved, due operation, provider-confirmed actual publication or explicit terminal/unknown state. Concurrent and ambiguous response tests, zero intentional duplicate or unauthorized dispatch. Capability-gated provider execution."
+    },
+    {
+      "id": "M6",
+      "title": "Scheduled operations, analytics and pilot",
+      "depends_on": [
+        "M5",
+        "M3"
+      ],
+      "required_events": [
+        "metrics_sync_started",
+        "metrics_sync_finished",
+        "metric_mapping_missing",
+        "post_metrics_first_available",
+        "weekly_report_generated",
+        "insight_generated",
+        "experiment_evaluated",
+        "insight_decided",
+        "insight_implemented",
+        "experiment_created",
+        "time_saved_survey_submitted",
+        "analytics_viewed",
+        "report_viewed",
+        "insight_viewed",
+        "social_task_run_claimed",
+        "social_task_run_finished"
+      ],
+      "optional_events": [
+        "report_export_requested"
+      ],
+      "funnel": "social_task_run_claimed → metrics_sync_finished → post_metrics_first_available → weekly_report_generated → insight_decided",
+      "release_gate": "Recurring scoped tasks succeed with browser closed; valid provider observations and corrected metric facts; report/dashboard reconciliation; weekly successful managed workspaces, retention, coverage and time-saved dashboards validated against eligible cohort."
+    },
+    {
+      "id": "M7",
+      "title": "Community inbox",
+      "depends_on": [
+        "M6"
+      ],
+      "required_events": [
+        "inbox_thread_received",
+        "inbox_classified",
+        "reply_draft_created",
+        "reply_confirmed",
+        "reply_failed",
+        "reply_reviewed",
+        "inbox_escalated",
+        "inbox_resolved"
+      ],
+      "optional_events": [],
+      "funnel": "inbox_thread_received → inbox_classified → reply_draft_created → reply_reviewed → reply_confirmed",
+      "release_gate": "Verified authorized inbox/reply provider capability, deduplicated events, reviewed response and escalation; tested injection, scope and SLA facts."
+    },
+    {
+      "id": "M8",
+      "title": "Extended creative, attribution and commercial evaluation",
+      "depends_on": [
+        "M6"
+      ],
+      "required_events": [
+        "tracking_link_created",
+        "conversion_received",
+        "attribution_computed",
+        "usage_reserved",
+        "usage_committed",
+        "usage_released",
+        "quota_exceeded"
+      ],
+      "optional_events": [
+        "landing_viewed",
+        "signup_started",
+        "trial_started",
+        "subscription_activated",
+        "subscription_changed",
+        "subscription_cancelled"
+      ],
+      "funnel": "usage_reserved → usage_committed; tracking_link_created → conversion_received → attribution_computed",
+      "release_gate": "Cost reservation and reconciliation, consented attribution and duplicate conversion handling; optional billing/trial metrics only if Cowork corresponding entitlements exist."
+    },
+    {
+      "id": "M9",
+      "title": "Guarded automation and further expansion",
+      "depends_on": [
+        "M6"
+      ],
+      "required_events": [
+        "autopilot_action_evaluated"
+      ],
+      "optional_events": [
+        "ad_action_confirmed"
+      ],
+      "funnel": "autopilot_action_evaluated → authorized outcome",
+      "release_gate": "Separate evidence of provider consent, explicit current policy and caps, deterministic gates, red-team tests and kill switch; paid actions optional and demand-gated.",
+      "additional_dependencies": "M7 required for reply automation; M8 when paid usage or spend control is involved."
+    }
+  ],
+  "data_quality": {
+    "schema_validity_ci_pct": 100,
+    "valid_delivery_within_15_min_target_pct": 99.5,
+    "checks": [
+      "required property types",
+      "unique event_id",
+      "outbox-to-sink reconciliation",
+      "tenant ownership",
+      "UTC and source interval correctness",
+      "late event and duplicate rate",
+      "metric freshness and coverage",
+      "ratio denominator consistency",
+      "provider correction replay",
+      "test traffic exclusion",
+      "connection attempt lifecycle and local active/grant reconciliation",
+      "selected resource and workspace/agent authorization isolation",
+      "canonical accepted message uniqueness and sequence ordering across channels",
+      "turn-to-inbound and logical reply uniqueness",
+      "per-destination delivery outbox reconciliation and consent/audience enforcement",
+      "provider-confirmed publication vs operation ledger, including ambiguous status"
+    ],
+    "alerting": "Engineering alert from M1 on unauthorized access, critical incident, outbox loss, schema error, duplicate domain intent/turn/operation or stale health. From M2 include conversation delivery lag and audience violations; from M5 unknown publish backlog; from M6 stale sync/coverage and mapping drift.",
+    "required_from_milestone": "M1",
+    "event_delivery_slo": "Proposed >=99.5% valid deduplicated authoritative product events ingested within 15 minutes of commit. Compare to committed domain outbox; track backlog age; event_delivery_failed recorded durably and alert outside the failing analytics sink.",
+    "privacy": "Allowlisted categorical codes only; sanitize errors to codes, restrict raw provider/transport references to operational stores. Document deletion/retention for provider data, connection, canonical transcript, delivery records and telemetry."
+  }
+}

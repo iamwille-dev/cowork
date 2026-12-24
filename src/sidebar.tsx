@@ -5,7 +5,7 @@ import {
   Dialog, DialogBackdrop, DialogPanel, DialogTitle, Menu, MenuButton, MenuItem, MenuItems, TransitionChild,
 } from '@headlessui/react';
 import {
-  Bars3Icon, BellIcon, CalendarIcon, ChatBubbleLeftRightIcon, Cog6ToothIcon, CircleStackIcon, FolderIcon, MoonIcon, SparklesIcon, SunIcon, XMarkIcon,
+  Bars3Icon, BellIcon, ChartBarIcon, CalendarIcon, ChatBubbleLeftRightIcon, Cog6ToothIcon, CircleStackIcon, FolderIcon, MoonIcon, SparklesIcon, SunIcon, XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { ChevronDownIcon, MagnifyingGlassIcon } from '@heroicons/react/20/solid';
 import { agentCatalog, type WorkspaceAgent } from './app/lib/workspace-agents';
@@ -15,6 +15,7 @@ const navigation = [
   { page: 'tasks', name: 'Tasks', icon: FolderIcon },
   { page: 'drive', name: 'Drive', icon: CircleStackIcon },
   { page: 'reminders', name: 'Reminders', icon: CalendarIcon },
+  { page: 'analytics', name: 'Social analytics', icon: ChartBarIcon },
 ] as const;
 
 type ShellProps = {
@@ -63,7 +64,7 @@ function SidebarNavigation({ account, agents, defaultAgentId, page, invitationCo
           <ul role="list" className="flex flex-1 flex-col gap-y-6">
             <li>
               <ul role="list" className="space-y-1">
-                {navigation.map((item) => (
+                {navigation.filter((item) => item.page !== 'analytics' || agents.some(({ Role }) => Role === 'Social Media')).map((item) => (
                   <li key={item.page}>
                     <button type="button" onClick={() => navigate(item.page)} aria-current={page === item.page ? 'page' : undefined}
                       className="shell-nav-item group flex w-full items-center gap-x-2.5 px-3 py-1.5 text-left text-sm font-semibold">

@@ -84,6 +84,11 @@ func addWorkspaceAgent(w http.ResponseWriter, r *http.Request, d *database, acco
 		agent.ID += "-" + key()
 	}
 	space.Agents = append(space.Agents, agent)
+	enrollment := "new_agent"
+	if space.RemovedAgentRoles[agent.Role] {
+		enrollment = "replacement_agent"
+	}
+	trackSocialAgentEnabled(d, space, account, agent, enrollment)
 	saveWorkspaceAgentSettings(w, d, account)
 }
 

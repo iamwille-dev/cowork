@@ -37,12 +37,12 @@ func taskAssignee(d *database, space *Workspace, selection string, fallback work
 func createBoardTask(w http.ResponseWriter, r *http.Request, d *database, a Account, space *Workspace, channelRole string) {
 	var input struct {
 		Title, Brief, Repository, ThreadID, Assignee string
-		UI, PlanOnly                                 bool
+		UI, PlanOnly, Background                     bool
 	}
 	if !decode(w, r, &input) {
 		return
 	}
-	if threadMessages(space, input.ThreadID) == nil {
+	if !space.threadVisibleTo(input.ThreadID, a.ID) {
 		fail(w, 404, "Conversation not found.")
 		return
 	}
@@ -61,8 +61,8 @@ func createBoardTask(w http.ResponseWriter, r *http.Request, d *database, a Acco
 		}
 	}
 	agent, member, ok := taskAssignee(d, space, input.Assignee, fallback)
-	if !ok {
-		fail(w, 400, "Select an agent or a team member in this workspace.")
+	if !ok || (space.privateThreadOwner(input.ThreadID) != "" && member != "" && member != a.ID) {
+		fail(w, 400, "Select an eligible assignee for this conversation.")
 		return
 	}
 	title, brief := strings.TrimSpace(input.Title), strings.TrimSpace(input.Brief)
@@ -74,6 +74,8 @@ func createBoardTask(w http.ResponseWriter, r *http.Request, d *database, a Acco
 		ID: key(), Title: title, Brief: brief, Repository: strings.TrimSpace(input.Repository),
 		Author: a.Name, Status: "Assigned", UI: input.UI, ThreadID: input.ThreadID,
 		AgentID: agent.ID, AgentRole: agent.Role, AssigneeMemberID: member,
+		PrivateMemberID: space.privateThreadOwner(input.ThreadID),
+		Background:      input.Background && !input.UI && strings.TrimSpace(input.Repository) == "",
 	}
 	if member == "" && !validateTaskAssignment(r.Context(), w, agent.Role, task) {
 		return
@@ -84,7 +86,7 @@ func createBoardTask(w http.ResponseWriter, r *http.Request, d *database, a Acco
 	}
 	space.Tasks = append(space.Tasks, task)
 	var request workerRequest
-	if agent.Role == "Developer" && !input.PlanOnly {
+	if usesDeveloperWorkflow(task, agent.Role) && !input.PlanOnly {
 		if next := nextWorkspaceTask(space, now, agent.Role); next != nil && next.ID == task.ID {
 			request = startTaskRun(d, space, next, agent, now)
 		}
@@ -209,6 +211,9 @@ func applyTaskUpdate(d *database, space *Workspace, task *Task, input taskUpdate
 		agent, member, ok := taskAssignee(d, space, *input.Assignee, workspaceAgent{})
 		if !ok {
 			return 400, "Select an agent or a team member in this workspace."
+		}
+		if task.PrivateMemberID != "" && member != "" && member != task.PrivateMemberID {
+			return 400, "A private task can only be assigned to its owner or an agent."
 		}
 		if member != "" && (task.Status == "Scheduled" || task.Status == "Paused") {
 			return 400, "Scheduled runs require an agent assignee."

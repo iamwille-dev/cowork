@@ -7,7 +7,7 @@ export function NewChatMenu({ agents, busy, opening, onChoose }: {
   agents: WorkspaceAgent[];
   busy: boolean;
   opening: boolean;
-  onChoose: (agentID: string) => void;
+  onChoose: (agentID: string, isPrivate?: boolean) => void;
 }) {
   return <Menu>
     <MenuButton as={Button} disabled={busy || opening} aria-busy={opening}>
@@ -26,6 +26,9 @@ export function NewChatMenu({ agents, busy, opening, onChoose }: {
           </span>
         </MenuItem>;
       })}
+      {agents.filter(({ID})=>ID).map(({ID,Name})=><MenuItem as="button" type="button" key={'private-'+ID} disabled={busy || opening} onClick={()=>onChoose(ID,true)}>
+        <span className="min-w-0"><strong className="block font-semibold">Private chat with {Name}</strong><small className="block">Only you can view this conversation</small></span>
+      </MenuItem>)}
     </MenuItems>
   </Menu>;
 }

@@ -44,7 +44,7 @@ func workerAccount(r *http.Request, d *database, route string) (Account, bool) {
 		return Account{}, false
 	}
 	for _, account := range d.Accounts {
-		if id == account.ID && (account.ClerkID != "" || route == "schedule/authorize" && !clerkEnabled()) {
+		if id == account.ID && (account.ClerkID != "" || !clerkEnabled()) {
 			return account, true
 		}
 	}

@@ -310,6 +310,7 @@ func onboardingAPI(w http.ResponseWriter, r *http.Request, d *database, profile 
 			}
 		}
 		d.Accounts[profile.Email] = account
+		trackSignup(d, account, input.Invite != "", "clerk")
 	} else if r.Method == http.MethodPost {
 		space := d.Workspaces[account.Workspace]
 		if account.ID != space.Owner {

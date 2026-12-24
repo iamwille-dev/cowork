@@ -342,7 +342,18 @@ func (a *app) saveSocialAccounts(ctx context.Context, kind, owner string, accoun
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, owner+":"+kind); err != nil {
+		return err
+	}
+	saved := 0
 	for _, account := range accounts {
+		var migrated bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM cowork_social_migrations WHERE owner_id=$1 AND kind=$2 AND social_subject=$3)`, owner, kind, account.subject).Scan(&migrated); err != nil {
+			return err
+		}
+		if migrated {
+			continue
+		}
 		digest := sha256.Sum256([]byte(owner + "\x00" + kind + "\x00" + account.subject))
 		id := base64.RawURLEncoding.EncodeToString(digest[:])
 		body, err := json.Marshal(account.credential)
@@ -356,6 +367,10 @@ func (a *app) saveSocialAccounts(ctx context.Context, kind, owner string, accoun
 		if err != nil {
 			return err
 		}
+		saved++
+	}
+	if saved == 0 {
+		return errors.New("These Meta accounts are managed through Cowork Composio.")
 	}
 	return tx.Commit()
 }

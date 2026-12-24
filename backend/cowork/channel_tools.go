@@ -112,11 +112,19 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	space := d.Workspaces[input.WorkspaceID]
+	if space == nil && r.URL.Path == "/internal/channel-tools/slack-lifecycle" {
+		w.WriteHeader(410)
+		return
+	}
 	if space == nil || (input.Channel == "telegram" && !telegramInstallationMatches(d, space, input.Agent, input.Installation, input.Conversation)) {
 		fail(w, 403, "Channel installation unavailable.")
 		return
 	}
 
+	if r.URL.Path == "/internal/channel-tools/slack-lifecycle" {
+		slackLifecycleAPI(w, d, space, input.channelActor, input.Data)
+		return
+	}
 	role := channelAgentRole(space, input.Agent)
 	var activeAgent workspaceAgent
 	if id, managed := strings.CutPrefix(input.Agent, "agent:"); managed {
@@ -145,6 +153,8 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case "/internal/channel-tools/shared-slack/status", "/internal/channel-tools/shared-slack/link", "/internal/channel-tools/shared-slack/message", "/internal/channel-tools/shared-slack/delivery":
+		sharedSlackAPI(w, r, d, space, input.channelActor, activeAgent, input.Data)
 	case "/internal/channel-tools/approval/request", "/internal/channel-tools/approval/prompt", "/internal/channel-tools/approval/claim", "/internal/channel-tools/approval/finish":
 		channelApprovalAPI(w, r, d, space, input.channelActor, activeAgent.ID, role, input.Data)
 	case "/internal/channel-tools/available":
@@ -221,6 +231,7 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 			result.PrivateMemory = &memory
 			result.DriveGrant = signDriveGrant(driveGrant{WorkspaceID: space.ID, MemberID: member.ID,
 				AgentID: activeAgent.ID, PrivateChannel: true, Expires: time.Now().Add(3 * time.Minute).Unix()})
+			result.SocialGrant = newSocialGrant(d, space, activeAgent, member, "", true)
 		}
 		jsonReply(w, 200, result)
 	case "/internal/channel-tools/schedule/authorize":
@@ -323,7 +334,7 @@ func ChannelToolBridge(w http.ResponseWriter, r *http.Request) {
 	case "/internal/channel-tools/task":
 		var data struct {
 			Title, Brief, Repository string
-			UI                       bool
+			UI, Background           bool
 			ThreadID                 string
 		}
 		if err := json.Unmarshal(input.Data, &data); err != nil {

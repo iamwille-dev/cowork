@@ -2,6 +2,7 @@ import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 import { taskStatuses } from '../../task-status.ts';
 import { taskPreviewUrl } from '../task-preview.ts';
+import { reportScheduledTask, scheduledTaskBlocker } from '../workflows/background-task.ts';
 
 type RecordResult = { id: string; status?: string; due?: string; error?: string; previewUrl?: string };
 export type WorkspaceWrite = (route: 'task' | 'task/schedule' | 'task/schedule/update' | 'task/update' | 'reminder', data: Record<string, unknown>) => Promise<RecordResult>;
@@ -77,12 +78,13 @@ export const updateTask = createTool({
 
 export const createTask = createTool({
   id: 'createTask',
-  description: 'Assign a task in the current Cowork workspace. The agent picks it up when available. Developer tasks use the workspace workflow. Other agents produce a written deliverable from the brief.',
+  description: 'Assign work on the Cowork task board when the participant asks for an assignment. Use background execution for a written deliverable or Workspace Drive work, and implementation for Developer sandbox work.',
   inputSchema: z.object({
     title: z.string().trim().min(1).max(120),
     brief: z.string().trim().min(1).max(6000),
     repository: z.url({ protocol: /^https$/ }).max(500).optional().describe('Repository URL explicitly supplied by the user'),
     changesUI: z.boolean().describe('Whether the task changes a user interface and needs a screenshot'),
+    execution: z.enum(['background', 'implementation']).optional().describe('Use background for general work, including when the active agent is Developer. Use implementation for software changes.'),
   }),
   outputSchema: outcome,
   execute: async (input, context) => {
@@ -90,6 +92,7 @@ export const createTask = createTool({
     if (typeof write !== 'function') return unavailable;
     return (write as WorkspaceWrite)('task', {
       Title: input.title, Brief: input.brief, Repository: input.repository, UI: input.changesUI,
+      ...(input.execution === 'background' && { Background: true }),
     });
   },
 });
@@ -128,6 +131,13 @@ export const scheduleTask = createTool({
   execute: async (input, context) => {
     const write = context?.requestContext?.get('workspaceWrite');
     if (typeof write !== 'function') return unavailable;
+    if (!input.changesUI && !input.repository) {
+      const error = await scheduledTaskBlocker(context?.requestContext, { Title: input.title, Brief: input.brief });
+      if (error) {
+        reportScheduledTask(context?.requestContext, error);
+        return { error };
+      }
+    }
     return (write as WorkspaceWrite)('task/schedule', {
       Title: input.title, Brief: input.brief,
       Repository: input.repository, UI: input.changesUI,

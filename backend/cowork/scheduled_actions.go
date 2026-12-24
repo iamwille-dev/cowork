@@ -37,8 +37,8 @@ func authorizeConversationSchedule(w http.ResponseWriter, r *http.Request, space
 	if !decode(w, r, &input) {
 		return
 	}
-	if threadMessages(space, input.ThreadID) == nil || space.threadHasRemovedAgent(input.ThreadID) ||
-		telegramThread(space, input.ThreadID) || slackLinked(space, input.ThreadID) {
+	if !space.threadVisibleTo(input.ThreadID, member.ID) || space.threadHasRemovedAgent(input.ThreadID) ||
+		telegramThread(space, input.ThreadID) || (slackLinked(space, input.ThreadID) && sharedSlackThread(space, input.ThreadID) == nil) {
 		fail(w, 404, "Conversation or agent unavailable.")
 		return
 	}
@@ -115,8 +115,8 @@ func (grant scheduledActionGrant) target(d *database, space *Workspace) (Account
 	if grant.Channel == nil {
 		account, member := driveMember(d, space.ID, grant.Member)
 		agent := space.threadAgent(grant.Thread)
-		valid := member && threadMessages(space, grant.Thread) != nil && !space.threadHasRemovedAgent(grant.Thread) &&
-			!telegramThread(space, grant.Thread) && !slackLinked(space, grant.Thread)
+		valid := member && space.threadVisibleTo(grant.Thread, grant.Member) && !space.threadHasRemovedAgent(grant.Thread) &&
+			!telegramThread(space, grant.Thread) && (!slackLinked(space, grant.Thread) || sharedSlackThread(space, grant.Thread) != nil)
 		return account, agent, valid && agent.ID == grant.Agent && agent.Role == grant.Role
 	}
 
@@ -196,6 +196,11 @@ func FireConversationSchedule(w http.ResponseWriter, r *http.Request) {
 		digest := sha256.Sum256([]byte(input.RunID))
 		due := time.UnixMilli(occurrence).UTC()
 		task.ID, task.Author, task.MemoryMemberID, task.ScheduledFor = hex.EncodeToString(digest[:24]), author.Name, author.ID, &due
+		task.PrivateMemberID = space.privateThreadOwner(task.ThreadID)
+		if task.PrivateMemberID != "" && task.PrivateMemberID != author.ID {
+			fail(w, 403, "Private conversation unavailable.")
+			return
+		}
 		space.Tasks = append(space.Tasks, task)
 	} else {
 		if grant.Channel != nil {
@@ -225,7 +230,12 @@ func FireConversationSchedule(w http.ResponseWriter, r *http.Request) {
 				fail(w, 410, "Conversation unavailable.")
 				return
 			}
-			*messages = append(*messages, Message{Text: grant.Text, Author: agent.Name, At: now, Agent: true})
+			message := Message{ID: key(), Text: grant.Text, Author: agent.Name, At: now, Agent: true, Origin: "agent"}
+			if thread := sharedSlackThread(space, grant.Thread); thread != nil && thread.Slack.SharedState == slackLinkActive {
+				message.SlackDelivery = "pending"
+				trackSharedDeliveryQueued(d, space, thread, &message)
+			}
+			*messages = append(*messages, message)
 		}
 	}
 

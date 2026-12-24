@@ -29,7 +29,7 @@ bot.onDirectMessage(async (thread, message) => {
   const response = await fetch(encore + (turn.guest ? '/api/guest/chat' : '/api/chat'), {
     method: 'POST',
     headers: { Cookie: turn.cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ Text: message.text, TimeZone: turn.timeZone, ThreadID: turn.threadId }),
+    body: JSON.stringify({ Text: message.text, TimeZone: turn.timeZone, ThreadID: turn.threadId, MessageID: message.id }),
     signal: AbortSignal.timeout(185_000),
   });
   const data = await response.json();
@@ -37,7 +37,13 @@ bot.onDirectMessage(async (thread, message) => {
   const messages = turn.guest ? data.messages : turn.threadId
     ? data.workspace.Threads?.find((item: { ID: string }) => item.ID === turn.threadId)?.Messages
     : data.workspace.Messages;
-  await thread.post(messages.at(-1).Text);
+  const accepted = messages.find((item: { Origin?: string; ClientMessageID?: string }) => item.Origin === 'web' && item.ClientMessageID === message.id);
+  if (accepted) {
+    const reply = messages.find((item: { ReplyTo?: string }) => item.ReplyTo === accepted.ID);
+    await thread.post(reply?.Text ?? (accepted.TurnState === 'failed' ? 'The agent turn could not be completed.' : 'Message saved. The agent will reply in the conversation.'));
+  } else {
+    await thread.post(messages.at(-1).Text);
+  }
 });
 
 export async function handleWebChat(request: IncomingMessage, response: ServerResponse) {

@@ -5,9 +5,14 @@ import { z } from 'zod';
 type DriveOperation = 'list' | 'read' | 'edit';
 type DriveRequest = (operation: DriveOperation, body: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
 
-export function bindDrive<T>(context: RequestContext<T>, grant?: string) {
+export function bindDrive<T>(context: RequestContext<T>, grant?: string, { haltAfterUnknownEdit = false } = {}) {
   if (!grant) return;
+  let uncertainEdit = false;
+  const unknownEdit = 'Cowork could not confirm the edit. Read the file again before trying another edit.';
   const request: DriveRequest = async (operation, body, signal) => {
+    const trackEdit = haltAfterUnknownEdit && operation === 'edit';
+    if (trackEdit && uncertainEdit) return { error: unknownEdit };
+    if (trackEdit) uncertainEdit = true;
     try {
       const timeout = AbortSignal.timeout(8000);
       const response = await fetch('http://127.0.0.1:4000/internal/drive/' + operation, {
@@ -16,10 +21,15 @@ export function bindDrive<T>(context: RequestContext<T>, grant?: string) {
         body: JSON.stringify(body),
         signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       });
-      return await response.json();
+      const result = await response.json();
+      if (trackEdit) {
+        uncertainEdit = response.status >= 500 || (response.ok && typeof result?.ID !== 'string');
+        if (uncertainEdit) return { error: unknownEdit };
+      }
+      return result;
     } catch {
       return { error: operation === 'edit'
-        ? 'Cowork could not confirm the edit. Read the file again before trying another edit.'
+        ? unknownEdit
         : 'Cowork could not access the drive.' };
     }
   };

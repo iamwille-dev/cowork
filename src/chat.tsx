@@ -117,8 +117,12 @@ function ConversationMessage({ message }: { message: { id: string; role: 'assist
     <div className="chat-turn-content">
       <div className="chat-byline">
         <strong>{record.Author}</strong>
+        {record.Origin === 'slack' && <span>Slack</span>}
+        {record.Origin === 'web' && <span>Cowork</span>}
         {date && <time dateTime={record.At}>{date}</time>}
       </div>
+      {record.TurnState === 'failed' && <p role="status" className="text-sm text-[var(--muted)]">Agent turn could not be completed.</p>}
+      {record.SlackDelivery && record.SlackDelivery !== 'confirmed' && <p role="status" className="text-sm text-[var(--muted)]">Slack delivery {record.SlackDelivery}</p>}
       <div ref={body} className="message-body">
         {agent ? <ReplyMarkdown text={record.Text} /> : record.Text}
       </div>
@@ -175,7 +179,7 @@ export function Conversation({
   const displayed = pending && messages.length === pending.before ? [...messages, pending.message] : messages;
   const records = new Map<string, Message>();
   const transcript: CopilotMessage[] = displayed.map((message, index) => {
-    const id = message.At + '-' + index;
+    const id = message.ID ?? message.At + '-' + index;
     records.set(id, message);
     return {
       id,

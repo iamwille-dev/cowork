@@ -83,6 +83,27 @@ Use Meta app roles or test accounts during development. Obtain the required Meta
 
 As workspace owner, open **Settings → Agent Connections**, connect an Instagram professional account or authorize Pages you manage in Facebook, then grant the account or Page to the **Social Media** agent. Ask the agent to summarize recent Instagram posts or list recently published posts from a specific Page. These connections provide read-only access. Reconnecting the same account preserves its grants. Instagram renews tokens on use within seven days of expiration. If a token expires or Meta withdraws its permissions, reconnect the account in Settings. Disconnecting removes the account and its grants from Cowork. You can also remove the app’s authorization from your account settings on the provider.
 
+### Workspace social accounts via Composio
+
+The **Social accounts** section in Settings → Agent Connections supports workspace-owned Composio accounts independently of the direct Meta integrations. In the Encore environment set `COMPOSIO_API_KEY` and a Composio OAuth auth config ID for each platform to enable:
+
+- `COMPOSIO_INSTAGRAM_AUTH_CONFIG_ID` — Instagram Login for Business/Creator accounts.
+- `COMPOSIO_FACEBOOK_AUTH_CONFIG_ID` — Facebook Pages with read permissions.
+- `COMPOSIO_TIKTOK_AUTH_CONFIG_ID` — TikTok user info, statistics and video list permissions.
+- `COMPOSIO_LINKEDIN_AUTH_CONFIG_ID` — LinkedIn organization access and read permissions. Set `COMPOSIO_LINKEDIN_API_VERSION` to a supported LinkedIn Marketing API version if needed.
+
+Use a Composio project configured for hosted Connect Links and the auth configs listed above. Set `COWORK_PUBLIC_URL` to the Cowork origin. This initial implementation uses the hosted link callback to the signed-in Settings page. The administrator then chooses a discovered account and selects **Verify and grant** for their Social Media coworker. Cowork verifies the connection, workspace, selected account and read capabilities before allowing any provider read. The Composio API key remains in Encore.
+
+Ask Sofia in Cowork or a verified Slack conversation to list the granted accounts, summarize recent posts, or report available account and post statistics. Post listing returns an account-bound pagination cursor when the provider supplies one. Detailed post metrics use an opaque reference issued from a permitted listing. The provider and approved scopes determine metric and pagination coverage. Cowork records available numeric observations in PostgreSQL and displays them under **Social analytics**, including observation times. Scheduled read-only social reports created in Cowork use the task creator’s current workspace membership and agent grants.
+
+The analytics page also includes administrator-facing workspace activity and product event delivery counts. Cowork validates authoritative events against the [tracking registry](docs/social-media/tracking-plan.json), queues them in PostgreSQL, and exports them to PostHog when the Encore environment has `POSTHOG_HOST` (such as `https://us.i.posthog.com`) and `POSTHOG_PROJECT_TOKEN` configured. Set `COWORK_ANALYTICS_ENVIRONMENT=production` for production and `COWORK_ANALYTICS_TEST=1` for synthetic traffic. Product events omit post content, prompts and credentials.
+
+For a legacy Meta account, the original workspace owner can first connect the matching account via Composio, then choose **Verify and migrate** under Social accounts. Cowork verifies the stable provider resource ID and published-post capability before retiring the direct credential and its old grants atomically in the shared PostgreSQL deployment. Legacy OAuth will not recreate that retired connection. Deployments with a separately configured Agent Connections database need a coordinated cutover.
+
+All 44 M1/M2 tracking event types have operation-bound producers, including agent run outcomes, model step metadata, Slack installation and identity lifecycle, data-quality checks and safety incidents. Missing provider-reported costs and token counts remain unavailable. The Social analytics administrator view includes recorded checks and incident resolution.
+
+Live verification of each provider’s OAuth, pagination and statistics remains required. See the [implementation milestones and acceptance criteria](docs/social-media/PRD.md).
+
 ## Upgrade an existing installation
 
 Stop the old backend and back up its `.cowork` directory. Keep that directory mounted at the same path, set `DATABASE_URL` to a fresh Cowork database, set `COWORK_REQUIRE_LEGACY_STATE=1`, and start the updated backend. The first database connection creates the tables and imports `backend/.cowork/state.json` in a single transaction. The backend verifies the imported records before committing and logs aggregate counts after the commit. PostgreSQL records the completed import, so restarts keep using the current database records. Verify that an existing account can sign in and open its conversations before archiving the original file. The import leaves `state.json` on disk, so protect it as a backup. It may contain plaintext Agent Connection credentials.
@@ -118,11 +139,21 @@ Set `COWORK_PUBLIC_URL` to the public HTTPS origin, `MASTRA_ENCRYPTION_KEY` to a
 
 Disconnecting removes the Slack installation from the workspace. Reconnecting reuses the same app and applies the agent’s current Cowork name. For an agent already connected through a shared or fixed-name app, disconnect that installation before adding its dedicated app.
 
+### Share a Slack conversation with Cowork
+
+Install the named Cowork agent in Slack and invite it to an internal **private** channel whose participants have verified Slack emails matching Cowork workspace members. From that channel, a workspace administrator mentions the agent and sends `link this conversation to Cowork`. Open the link returned by the bot and choose **Share with workspace** in Cowork. This explicitly shares subsequent thread messages with the Cowork workspace and sends Cowork messages to the verified Slack audience.
+
+Continue the same conversation either in Cowork or the linked Slack thread. Both use the canonical workspace transcript and agent turn queue. Cowork saves Slack delivery status and suppresses duplicate inbound messages. Pending messages and interrupted sends remain visible in the conversation. An administrator can unlink Slack and continue in Cowork. To link an existing named Cowork conversation, open it as a workspace administrator, choose **Link Slack**, and mention the same agent in an eligible private Slack thread with the generated command. Open Cowork to confirm sharing. Codes expire in ten minutes and are bound to the administrator, workspace and agent. The existing Cowork conversation retains its history, and its next turns synchronize with Slack. Cowork does not automatically repost earlier messages. For a member-only conversation, choose **Private chat with the agent** from New chat, then use **Link Slack** and send its code in a one-to-one Slack DM. Alternatively, send the link command without a code in the DM to create a new private canonical conversation. Confirm the private link in Cowork as the same verified member. Even workspace administrators cannot read another member's private conversation. Private tasks, reminders and artifacts are member-scoped. Existing Slack-only history is not automatically imported. Cowork supports relinking after unlink or installation replacement without reposting historical messages.
+
+Slack sends carry an opaque delivery reference in message metadata. When Slack explicitly rate-limits a post, Cowork retries with backoff. Ambiguous sends are checked using Slack history rather than replayed. Use **Check Slack delivery** to queue another reconciliation attempt if the status is unknown. **Retry failed deliveries** is available only for provider-rejected or pre-send blocked messages whose non-delivery is known. Some Slack installations limit history reads; a missing or inaccessible result preserves the unknown status.
+
+Public Slack channels and legacy mirrored threads retain their existing behavior until their audience-specific migration flows are enabled.
+
 ### Manage legacy Slack installations
 
 Existing shared Cowork apps use `SLACK_APP_ID`, `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the worker. Their OAuth and Events API URLs are in the [legacy app manifest](deploy/slack-app-manifest.json). For manually managed installs, the Slack app owner controls the online dot in the app’s settings.
 
-Each Slack workspace is associated with one Cowork workspace. When the workspace owner chooses Slack as an agent's preferred channel, its internal public Slack threads are mirrored into Cowork under a stable conversation ID. Participants reply in Slack. Direct messages and private Slack channels keep their history in Slack. Run one worker per deployment.
+Each Slack workspace is associated with one Cowork workspace. Internal public Slack threads from a named agent installation are mirrored into Cowork under a stable conversation ID. Participants reply in Slack in those mirrored threads. Direct messages and private Slack channels retain their existing Slack history until an eligible private thread is explicitly shared. Run one worker per deployment.
 
 ## Telegram group conversations
 

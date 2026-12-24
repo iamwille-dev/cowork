@@ -1,6 +1,6 @@
 import { getRequestListener } from '@hono/node-server';
 import { respondFromChannel } from './mastra/channels/tools.ts';
-import { createSlackHandler } from './mastra/channels/slack.ts';
+import { createSlackHandler, deliverSharedSlackMessage } from './mastra/channels/slack.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -16,6 +16,7 @@ import { mastra } from './mastra/index.ts';
 import { liveModel } from './mastra/agents/index.ts';
 import { createTelegramHandler, startTelegram } from './mastra/channels/telegram.ts';
 import { handleWebChat } from './mastra/channels/web.ts';
+import { captureWorkerTelemetry } from './mastra/worker-telemetry.ts';
 
 const types: Record<string, string> = {
   'plan.md': 'text/markdown; charset=utf-8',
@@ -49,7 +50,7 @@ async function worker(request: IncomingMessage, response: ServerResponse) {
       response.end(bytes);
       return;
     }
-    if (request.method !== 'POST' || !['/task', '/chat', '/approval', '/scheduled-task', '/task-scope', '/gmail-digest-check', '/gmail-digest'].includes(url)) {
+    if (request.method !== 'POST' || !['/task', '/chat', '/approval', '/scheduled-task', '/task-scope', '/gmail-digest-check', '/gmail-digest', '/slack-delivery'].includes(url)) {
       response.writeHead(404).end();
       return;
     }
@@ -66,8 +67,11 @@ async function worker(request: IncomingMessage, response: ServerResponse) {
     const payload = JSON.parse(Buffer.concat(chunks).toString());
     const session = request.headers['x-cowork-session'];
     const validSession = typeof session === 'string' && /^[a-f0-9]{48}(?:\.\d+\.[a-f0-9]{64})?$/.test(session) ? session : undefined;
+    const result = await captureWorkerTelemetry(payload.TelemetryRunID, async () => {
     let result;
-    if (url === '/approval') {
+    if (url === '/slack-delivery') {
+      result = await deliverSharedSlackMessage(payload.SlackDelivery);
+    } else if (url === '/approval') {
       result = payload.Resume ? await respond(payload, validSession) : await executeApprovedAction(payload);
     } else if (url === '/task-scope') {
       const scope = await checkTaskScope(payload.Role, payload.Task);
@@ -82,6 +86,8 @@ async function worker(request: IncomingMessage, response: ServerResponse) {
       const turn = liveModel && await respondFromChannel(mastra, payload.ChannelActor, payload.Messages, { telegramThreadId: payload.ThreadID });
       result = turn || { Reply: '' };
     } else result = await respond(payload, validSession);
+    return result;
+    });
     response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
   } catch (error) {
     console.error('Cowork worker request failed:', error instanceof Error ? error.name : 'Unknown error');

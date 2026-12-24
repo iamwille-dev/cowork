@@ -158,17 +158,25 @@ func prepareChatConnection(d *database, space *Workspace, agent workspaceAgent, 
 }
 
 func prepareWebTurn(d *database, space *Workspace, account Account, agent workspaceAgent, threadID, zone string) (workerRequest, string, error) {
+	if !space.threadVisibleTo(threadID, account.ID) {
+		return workerRequest{}, "", errors.New("Conversation not found.")
+	}
 	hasGuests := hasActiveGuestGrant(d, space.ID, threadID)
 	memory := space.memoryFor(account.ID, agent.ID)
 	request := workerRequest{
 		Role: agent.Role, AgentName: agent.Name, WorkspaceID: space.ID, ThreadID: threadID, TimeZone: zone,
-		UseWorkspaceMemory: !hasGuests, ToolGrants: append([]toolGrant(nil), space.ToolGrants[account.ID]...),
+		UseWorkspaceMemory:     !hasGuests,
+		ToolGrants:             append([]toolGrant(nil), space.ToolGrants[account.ID]...),
 		ScheduleSession:        newWorkerSession(account.ID),
 		CanScheduleGmailDigest: account.ID == space.Owner && !hasGuests && space.AgentConnectionEnabled,
 	}
 	if !hasGuests {
 		request.DriveGrant = newDriveGrant(space, account.ID, threadID, agent.ID, nil)
 		request.AgentMemory = memory.Items
+		request.SocialGrant = newSocialGrant(d, space, agent, account, threadID, false)
+	}
+	if space.privateThreadOwner(threadID) != "" {
+		request.PrivateConversation = true
 	}
 	if err := prepareChatConnection(d, space, agent, threadID, &request); err != nil {
 		return request, "", errors.New("Could not unlock the saved Agent Connection key.")
@@ -183,11 +191,7 @@ func prepareWebTurn(d *database, space *Workspace, account Account, agent worksp
 	return request, memory.Revision, nil
 }
 
-func recordWebReply(space *Workspace, account Account, agent workspaceAgent, request workerRequest, memoryRevision string, result workerResponse) bool {
-	messages := threadMessages(space, request.ThreadID)
-	if messages == nil {
-		return false
-	}
+func saveWebMemoryUpdate(space *Workspace, account Account, agent workspaceAgent, request workerRequest, memoryRevision string, result *workerResponse) {
 	if request.UseWorkspaceMemory && result.AgentMemory != nil {
 		items, err := normalizeAgentMemory(*result.AgentMemory)
 		if err == nil {
@@ -202,7 +206,21 @@ func recordWebReply(space *Workspace, account Account, agent workspaceAgent, req
 		}
 		result.Reply = strings.TrimSpace(result.Reply + "\n\n" + confirmation)
 	}
+}
+
+func recordWebReply(d *database, space *Workspace, account Account, agent workspaceAgent, request workerRequest, memoryRevision string, result workerResponse) bool {
+	messages := threadMessages(space, request.ThreadID)
+	if messages == nil {
+		return false
+	}
+	saveWebMemoryUpdate(space, account, agent, request, memoryRevision, &result)
 	reply := Message{Author: request.AgentName, Text: result.Reply, At: time.Now(), Agent: true}
+	if request.SharedConversation {
+		reply.ID, reply.Origin = key(), "agent"
+		if thread := sharedSlackThread(space, request.ThreadID); thread != nil && thread.Slack.SharedState == slackLinkActive {
+			reply.SlackDelivery = "pending"
+		}
+	}
 	if space.threadAgent(request.ThreadID).ID == agent.ID && !space.threadHasRemovedAgent(request.ThreadID) {
 		for i := range result.ApprovalRequests {
 			result.ApprovalRequests[i].TimeZone = request.TimeZone
@@ -210,6 +228,11 @@ func recordWebReply(space *Workspace, account Account, agent workspaceAgent, req
 		reply.ApprovalIDs = saveApprovalRequests(space, account.ID, request.ThreadID, agent.ID, result.ApprovalRequests)
 	}
 	if reply.Text != "" || len(reply.ApprovalIDs) > 0 {
+		if reply.SlackDelivery == "pending" {
+			if thread := sharedSlackThread(space, request.ThreadID); thread != nil {
+				trackSharedDeliveryQueued(d, space, thread, &reply)
+			}
+		}
 		*messages = append(*messages, reply)
 	}
 	return true
@@ -257,20 +280,43 @@ func decideApproval(w http.ResponseWriter, r *http.Request, d *database, account
 func executeApproval(w http.ResponseWriter, r *http.Request, d *database, account Account, space *Workspace, approval *actionApproval, decision string) {
 	threadID := approval.ThreadID
 	agent := space.threadAgent(threadID)
-	if !approval.Action.valid() || threadMessages(space, threadID) == nil || space.threadHasRemovedAgent(threadID) ||
+	shared := sharedSlackThread(space, threadID)
+	if !approval.Action.valid() || !space.threadVisibleTo(threadID, account.ID) || space.threadHasRemovedAgent(threadID) ||
 		agent.ID != approval.AgentID || (approval.AgentRole != "" && agent.Role != approval.AgentRole) ||
-		slackLinked(space, threadID) || telegramThread(space, threadID) {
+		(slackLinked(space, threadID) && shared == nil) || telegramThread(space, threadID) {
 		fail(w, 409, "The agent or conversation for this approval is no longer available.")
 		return
+	}
+	if shared != nil {
+		for _, message := range shared.Messages {
+			if message.TurnState == "queued" || message.TurnState == "running" {
+				fail(w, 409, "Wait for the current shared conversation turn to finish before deciding this approval.")
+				return
+			}
+		}
+		for _, existing := range space.ActionApprovals {
+			if existing.ThreadID == threadID && existing.Status == "Running" && time.Since(existing.DecidedAt) < approvalExecutionTimeout {
+				fail(w, 409, "Another approval is running in this conversation.")
+				return
+			}
+		}
 	}
 	zone := approval.Action.TimeZone
 	if zone == "" {
 		zone = "UTC"
 	}
-	request, memoryRevision, err := prepareWebTurn(d, space, account, agent, threadID, zone)
-	if err != nil {
-		fail(w, 500, err.Error())
-		return
+	var request workerRequest
+	var memoryRevision string
+	if shared != nil {
+		request = prepareSharedTurn(d, space, account, agent, threadID, zone, "web")
+		memoryRevision = space.memoryFor(account.ID, agent.ID).Revision
+	} else {
+		var err error
+		request, memoryRevision, err = prepareWebTurn(d, space, account, agent, threadID, zone)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
 	}
 	if approval.Action.RunID == "" && request.AgentConnectionWorkspace == "" {
 		fail(w, 409, "The agent's connection is no longer available for this conversation.")
@@ -280,8 +326,7 @@ func executeApproval(w http.ResponseWriter, r *http.Request, d *database, accoun
 	if approval.Action.RunID == "" {
 		request.Approval = &approval.Action
 	} else {
-		request.Resume = &toolApprovalResume{RunID: approval.Action.RunID, ToolCallID: approval.Action.ToolCallID,
-			Tool: approval.Action.Tool, Declined: decision == "decline"}
+		request.Resume = &toolApprovalResume{RunID: approval.Action.RunID, ToolCallID: approval.Action.ToolCallID, Tool: approval.Action.Tool, Declined: decision == "decline"}
 		request.Messages = []Message{{Author: account.Name, SenderID: account.ID}}
 		session = tokenFor(r)
 		if clerkEnabled() {
@@ -299,7 +344,9 @@ func executeApproval(w http.ResponseWriter, r *http.Request, d *database, accoun
 		}
 	}
 	id := approval.ID
+	request.SocialGrant = correlateSocialGrant(request.SocialGrant, id)
 	approval.Status, approval.Decision, approval.DecidedAt = "Running", decision, time.Now()
+	startTrackedRun(d, space, &request, agent, id, "internal", "web", approval.DecidedAt)
 	if !saveTaskChange(w, d, "Could not save the decision.") {
 		return
 	}
@@ -329,13 +376,18 @@ func executeApproval(w http.ResponseWriter, r *http.Request, d *database, accoun
 				current.Status = "Declined"
 			}
 			if !request.UseWorkspaceMemory || !hasActiveGuestGrant(latest, space.ID, threadID) {
-				recordWebReply(latest.Workspaces[space.ID], account, agent, request, memoryRevision, result)
+				recordWebReply(latest, latest.Workspaces[space.ID], account, agent, request, memoryRevision, result)
 			}
 		case result.IssueNumber > 0:
 			current.Status, current.IssueNumber = "Approved", result.IssueNumber
 		default:
 			current.Status = "Outcome unknown"
 		}
+		status, code := "succeeded", ""
+		if runErr != nil || result.Error != "" || current.Status == "Outcome unknown" {
+			status, code = "failed", "approval_failed"
+		}
+		finishTrackedRun(latest, latest.Workspaces[space.ID], request, result, status, code)
 		if saveTaskChange(w, latest, "Could not save the outcome. Check before retrying.") {
 			view(w, latest, account)
 		}

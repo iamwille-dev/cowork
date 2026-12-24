@@ -15,8 +15,40 @@ async function exists(path: string) { try { await access(path); return true; } c
 
 type Options = {
   workspace: string; databaseUrl: string; schema?: string; connectionSchema?: string;
-  stateDir: string; execute?: boolean; confirmation?: string; maintenance?: boolean; encryptionKey?: string; revokeGoogle?: (token: string) => Promise<void>;
+  stateDir: string; execute?: boolean; confirmation?: string; maintenance?: boolean; encryptionKey?: string;
+  revokeGoogle: (token: string) => Promise<void>;
+  revokeComposio?: (workspace: string, account: string) => Promise<void>;
 };
+
+async function revokeGoogleToken(token: string) {
+  const response = await fetch('https://oauth2.googleapis.com/revoke', {
+    method: 'POST', body: new URLSearchParams({ token }), signal: AbortSignal.timeout(10_000),
+  });
+  // Google's invalid_token response means the credential is already unusable.
+  const alreadyRevoked = response.status === 400 && (await response.json().catch(() => ({})) as { error?: string }).error === 'invalid_token';
+  await response.body?.cancel().catch(() => {});
+  if (!response.ok && !alreadyRevoked) throw new Error('Google revocation failed; retry before erasing credentials');
+}
+
+async function revokeComposioAccount(workspace: string, account: string) {
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(account) || !process.env.COMPOSIO_API_KEY) {
+    throw new Error('Composio credential cleanup requires a valid account reference and project key');
+  }
+  const endpoint = 'https://backend.composio.dev/api/v3.1/connected_accounts/' + account;
+  const headers = { 'x-api-key': process.env.COMPOSIO_API_KEY };
+  const response = await fetch(endpoint, { headers, signal: AbortSignal.timeout(15_000), redirect: 'error' });
+  if (response.status === 404) return;
+  if (!response.ok) throw new Error('Composio account verification failed before erasure');
+  const details = await response.json() as { id?: string; user_id?: string };
+  if (details.id !== account || details.user_id !== 'cowork_workspace_' + workspace) {
+    throw new Error('Composio account does not belong to the workspace being erased');
+  }
+  const revoked = await fetch(endpoint + '/revoke', { method: 'POST', headers, signal: AbortSignal.timeout(15_000), redirect: 'error' }).catch(() => undefined);
+  await revoked?.body?.cancel().catch(() => {});
+  const deleted = await fetch(endpoint, { method: 'DELETE', headers, signal: AbortSignal.timeout(15_000), redirect: 'error' });
+  if (!deleted.ok && deleted.status !== 404) throw new Error('Composio credential cleanup failed; retry before erasure');
+  await deleted.body?.cancel().catch(() => {});
+}
 
 /** Operator-only erasure. All app replicas, workers and sandboxes must be stopped first.
  * No HTTP route exposes this function. Dry-run is the default. See docs/security/data-deletion.md.
@@ -42,11 +74,19 @@ export async function eraseWorkspace(options: Options) {
     if (execute) await db.query(`SELECT revision FROM ${schema}.cowork_storage_revision WHERE singleton FOR UPDATE`);
     const records = `${schema}.cowork_records`;
     const result = await db.query(`SELECT payload FROM ${records} WHERE kind='Workspaces' AND record_key=$1`, [workspace]);
-    const space = result.rows[0]?.payload as { Tasks?: { ID: string }[] } | undefined;
+    const space = result.rows[0]?.payload as {
+      Tasks?: { ID: string }[];
+      SocialConnections?: { RemoteConnectionID?: string }[];
+      SocialConnectionIntents?: Record<string, { RemoteConnectionID?: string }>;
+    } | undefined;
     const accounts = await db.query(`SELECT payload->>'ClerkID' AS clerk_id, payload->>'Email' AS email FROM ${records} WHERE kind='Accounts' AND payload->>'Workspace'=$1`, [workspace]);
     const owners: string[] = accounts.rows.map(r => r.clerk_id).filter(Boolean);
     const emails: string[] = accounts.rows.map(r => r.email).filter(Boolean);
     const tasks = space?.Tasks?.map(t => t.ID) ?? [];
+    const socialAccounts = new Set([
+      ...(space?.SocialConnections ?? []),
+      ...Object.values(space?.SocialConnectionIntents ?? {}),
+    ].map(({ RemoteConnectionID }) => RemoteConnectionID).filter((id): id is string => Boolean(id)));
     if (tasks.some(id => !/^[a-f0-9]{48}$/.test(id))) throw new Error('Unexpected task identifier; manual review required');
     // Refuse a legacy import source that could resurrect erased data on a fresh database.
     if (await exists(resolve(stateDir, 'state.json'))) throw new Error('Legacy state.json requires migration/removal before erasure');
@@ -97,7 +137,8 @@ export async function eraseWorkspace(options: Options) {
     }
     const hasConnections = (await db.query('SELECT to_regclass($1) AS name', [`${connections}.connections`])).rows[0].name;
     const credentialCount = hasConnections ? Number((await db.query(`SELECT count(*) FROM ${connections}.connections WHERE owner_id=ANY($1::text[])`, [owners])).rows[0].count) : 0;
-    const report = { workspace, exists: Boolean(space), accounts: accounts.rowCount, memoryThreads: threads.length, taskArtifacts: tasks.length, credentials: credentialCount, executed: false };
+    const report = { workspace, exists: Boolean(space), accounts: accounts.rowCount, memoryThreads: threads.length,
+      taskArtifacts: tasks.length, credentials: credentialCount, socialCredentials: socialAccounts.size, executed: false };
     if (!execute) { await db.query('ROLLBACK'); return report; }
     if (hasConnections) {
       const gmail = await db.query(`SELECT id,owner_id,credential FROM ${connections}.connections WHERE owner_id=ANY($1::text[]) AND kind='gmail'`, [owners]);
@@ -109,16 +150,10 @@ export async function eraseWorkspace(options: Options) {
         decipher.setAAD(Buffer.from(row.owner_id + '\0' + row.id));
         decipher.setAuthTag(sealed.subarray(-16));
         const token = Buffer.concat([decipher.update(sealed.subarray(12,-16)),decipher.final()]).toString();
-        if (options.revokeGoogle) await options.revokeGoogle(token);
-        else {
-          const response = await fetch('https://oauth2.googleapis.com/revoke', { method:'POST', body:new URLSearchParams({token}), signal:AbortSignal.timeout(10_000) });
-          // Google's invalid_token response means it is already unusable. Other failures block erasure.
-          const alreadyRevoked = response.status === 400 && (await response.json().catch(() => ({})) as {error?:string}).error === 'invalid_token';
-          if (!response.ok && !alreadyRevoked) throw new Error('Google revocation failed; retry before erasing credentials');
-          await response.body?.cancel().catch(() => {});
-        }
+        await options.revokeGoogle(token);
       }
     }
+    for (const account of socialAccounts) await (options.revokeComposio ?? revokeComposioAccount)(workspace, account);
     // This tombstone contains no email, credential or content. Keep it outside restored backup sets.
     await mkdir(resolve(stateDir, 'deletion-tombstones'), { recursive: true, mode: 0o700 });
     await writeFile(tombstoneFile, JSON.stringify({ workspace, requestedAt: new Date().toISOString(), status: 'pending' }), { mode: 0o600 });
@@ -158,13 +193,13 @@ export async function eraseWorkspace(options: Options) {
     }
     for (const id of tasks) await rm(resolve(stateDir, 'artifacts', id), { recursive: true, force: true });
     if (hasConnections) {
-      for (const table of ['google_intents', 'github_intents', 'social_intents', 'activity_logs', 'workspace_credentials', 'connections']) {
+      for (const table of ['google_intents', 'github_intents', 'social_intents', 'cowork_social_migrations', 'activity_logs', 'workspace_credentials', 'connections']) {
         if ((await db.query('SELECT to_regclass($1) AS name', [`${connections}.${table}`])).rows[0].name) {
           await db.query(`DELETE FROM ${connections}.${identifier(table)} WHERE owner_id=ANY($1::text[])`, [owners]);
         }
       }
     }
-    for (const table of ['cowork_drive_access', 'cowork_drive_items']) {
+    for (const table of ['cowork_drive_access', 'cowork_drive_items', 'cowork_social_metric_observations', 'cowork_tracking_outbox']) {
       if ((await db.query('SELECT to_regclass($1) AS name', [`${schema}.${table}`])).rows[0].name) {
         if (table === 'cowork_drive_items') await db.query(`UPDATE ${schema}.${table} SET parent_id=NULL WHERE workspace_id=$1`, [workspace]);
         await db.query(`DELETE FROM ${schema}.${table} WHERE workspace_id=$1`, [workspace]);
@@ -194,6 +229,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   if (process.env.AGENT_CONNECTIONS_DATABASE_URL) throw new Error('Separate Agent Connections database needs an operator-reviewed erasure plan');
   try {
     const result = await eraseWorkspace({ workspace, confirmation, execute: Boolean(confirmation),
+      revokeGoogle: revokeGoogleToken,
       maintenance: process.env.COWORK_MAINTENANCE === '1', databaseUrl: process.env.DATABASE_URL || '',
       schema: process.env.COWORK_DATABASE_SCHEMA, encryptionKey: process.env.LOCAL_ENCRYPTION_KEY, stateDir: resolve(process.env.COWORK_STATE_DIR || 'backend/.cowork') });
     console.log(JSON.stringify(result));

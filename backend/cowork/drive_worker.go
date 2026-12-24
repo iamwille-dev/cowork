@@ -56,8 +56,8 @@ func driveMember(d *database, workspaceID, memberID string) (Account, bool) {
 func authorizeDriveWorker(d *database, grant driveGrant) (*Workspace, driveActor, bool) {
 	space := d.Workspaces[grant.WorkspaceID]
 	account, ok := driveMember(d, grant.WorkspaceID, grant.MemberID)
-	if !ok || space == nil || hasActiveGuestGrant(d, space.ID, grant.ThreadID) ||
-		telegramThread(space, grant.ThreadID) || slackLinked(space, grant.ThreadID) {
+	if !ok || space == nil || !space.threadVisibleTo(grant.ThreadID, grant.MemberID) || hasActiveGuestGrant(d, space.ID, grant.ThreadID) ||
+		telegramThread(space, grant.ThreadID) || (slackLinked(space, grant.ThreadID) && space.privateThreadOwner(grant.ThreadID) != grant.MemberID) {
 		return nil, driveActor{}, false
 	}
 	if grant.PrivateChannel {

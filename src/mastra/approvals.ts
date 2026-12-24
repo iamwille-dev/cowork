@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { RequireToolApprovalFn } from '@mastra/core/tools';
 import { z } from 'zod';
+import { socialReadTools } from './tools/social.ts';
 
 export const githubIssueApproval = 'github_create_issue';
 
@@ -61,7 +62,7 @@ export function toolApprovalScope(tool: string, args: Record<string, unknown>): 
 export function requireToolApproval(grants: readonly ToolGrant[] = []): RequireToolApprovalFn {
   return ({ toolName, args }) => {
     // These tools bind schedules to the current requester and conversation.
-    if (['scheduleAction', 'listScheduledActions', 'manageScheduledAction'].includes(toolName)) return false;
+    if (['scheduleAction', 'listScheduledActions', 'manageScheduledAction', ...socialReadTools].includes(toolName)) return false;
     const scope = toolApprovalScope(toolName, args);
     return !grants.some(({ Tool, Scope }) => Tool === toolName && Scope === scope);
   };

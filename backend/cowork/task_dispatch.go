@@ -178,10 +178,22 @@ func claimNextTask(now time.Time) (workerRequest, error) {
 		return workerRequest{}, nil
 	}
 	agent, available := taskAgent(space, *task)
-	if task.Status == "Running" && (usesDeveloperWorkflow(*task, agent.Role) || usesDeveloperWorkflow(*task, task.AgentRole) ||
+	if task.PrivateMemberID != "" {
+		if _, active := driveMember(d, space.ID, task.PrivateMemberID); !active {
+			available = false
+		}
+	}
+	if task.Status == "Running" {
+		started := taskRunStarted(*task)
+		if started != nil {
+			finishTrackedRun(d, space, workerRequest{TelemetryRunID: taskTrackingRunID(task.ID, *started), TelemetryStarted: started, TelemetryAgentID: task.AgentID, ThreadID: task.ThreadID, Role: task.AgentRole}, workerResponse{}, "failed", "task_interrupted")
+		}
+	}
+	if task.Status == "Running" && (task.RunMayWrite || usesDeveloperWorkflow(*task, agent.Role) || usesDeveloperWorkflow(*task, task.AgentRole) ||
 		(!available && task.ScheduledFor == nil)) {
-		// A developer runner can change external state. An expired claim has an unknown outcome.
+		// A run with write access may have changed external state before its lease expired.
 		task.Status, task.WorkflowStarted, task.ScheduledStarted = "Failed", nil, nil
+		task.RunMayWrite = false
 		task.Error = "The agent run was interrupted. Check for partial work before running this task again."
 		appendTaskNote(task, "Cowork dispatcher", task.Error, now)
 		return workerRequest{}, save(d)
@@ -208,16 +220,14 @@ func startTaskRun(d *database, space *Workspace, task *Task, agent workspaceAgen
 	} else {
 		run.WorkflowStarted = &now
 	}
-	if task.Status == "Scheduled" && task.RecurrenceStart != nil && recurrenceDays(task.Recurrence) > 0 {
+	recurring := task.Status == "Scheduled" && task.RecurrenceStart != nil && recurrenceDays(task.Recurrence) > 0
+	if recurring {
 		// Persist the instance and advance the schedule in the same write.
 		next := nextOccurrence(*task, now)
 		task.ScheduledFor = &next
 		run.ID, run.RunRecurrence = key(), task.Recurrence
 		run.Recurrence, run.RecurrenceStart = "", nil
 		run.Notes = nil
-		space.Tasks = append(space.Tasks, run)
-	} else {
-		*task = run
 	}
 	zone := run.ScheduledTimeZone
 	if zone == "" {
@@ -232,17 +242,43 @@ func startTaskRun(d *database, space *Workspace, task *Task, agent workspaceAgen
 		configureGmailDigest(d, space, agent, &request)
 	} else if run.MemoryMemberID != "" && !hasActiveGuestGrant(d, space.ID, run.ThreadID) {
 		request.AgentMemory = space.memoryFor(run.MemoryMemberID, agent.ID).Items
+		if run.PrivateMemberID != "" {
+			request.PrivateConversation = true
+		}
 		if _, member := driveMember(d, space.ID, run.MemoryMemberID); member &&
 			!telegramThread(space, run.ThreadID) && !slackLinked(space, run.ThreadID) {
 			request.ToolGrants = space.ToolGrants[run.MemoryMemberID]
 			request.DriveGrant = newDriveGrant(space, run.MemoryMemberID, run.ThreadID, agent.ID, &run)
 		}
 	}
+	run.RunMayWrite = false
+	if request.DriveGrant != "" {
+		for _, grant := range request.ToolGrants {
+			if grant.Tool == "editDriveFile" && grant.Scope == "" {
+				run.RunMayWrite = true
+				break
+			}
+		}
+	}
+	if recurring {
+		space.Tasks = append(space.Tasks, run)
+	} else {
+		*task = run
+	}
+	request.Task = run
+	trigger := "task"
+	if run.ScheduledFor != nil {
+		trigger = "schedule"
+	}
+	startTrackedRun(d, space, &request, agent, taskTrackingRunID(run.ID, now), trigger, "", now)
+	if run.GmailConnectionID == "" {
+		request.SocialGrant = correlateSocialGrant(taskSocialGrant(d, space, agent, run), request.TelemetryRunID)
+	}
 	return request
 }
 
 func usesDeveloperWorkflow(task Task, role string) bool {
-	return role == "Developer" && task.GmailConnectionID == "" &&
+	return role == "Developer" && task.GmailConnectionID == "" && !task.Background &&
 		(task.ScheduledFor == nil || task.UI || task.Repository != "")
 }
 
@@ -272,9 +308,12 @@ func executeTaskRun(request workerRequest, scopeChecked bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	result, runErr := worker(ctx, path, request, "")
-	if path == "task" && runErr != nil && !errors.Is(runErr, errWorkerResponse) && !errors.Is(runErr, syscall.ECONNREFUSED) {
+	if (path == "task" || request.Task.RunMayWrite) && runErr != nil && !errors.Is(runErr, errWorkerResponse) && !errors.Is(runErr, syscall.ECONNREFUSED) {
 		// Keep the lease until expiry when the worker may still be running.
 		return nil
+	}
+	if path == "scheduled-task" && runErr == nil && result.Error == "" && strings.TrimSpace(result.Reply) == "" {
+		result.Error = "The agent service returned no task deliverable."
 	}
 	return finishTaskRun(request, result, runErr)
 }
@@ -308,7 +347,13 @@ func storeTaskResult(request workerRequest, result workerResponse, runErr error,
 		if task.ID != request.Task.ID || task.Status != "Running" || current == nil || started == nil || !current.Equal(*started) {
 			continue
 		}
+		status, code := "succeeded", ""
+		if runErr != nil || result.Error != "" {
+			status, code = "failed", "task_failed"
+		}
+		finishTrackedRun(d, space, request, result, status, code)
 		task.ScheduledStarted, task.WorkflowStarted = nil, nil
+		task.RunMayWrite = false
 		task.Status = "Ready for review"
 		task.Review = nil
 		task.Result, task.Error, task.Steps, task.Artifacts = result.Reply, result.Error, result.Steps, result.Artifacts
@@ -356,4 +401,8 @@ func appendTaskNote(task *Task, author, note string, at time.Time) {
 		note = strings.TrimSpace(string(characters[:999])) + "…"
 	}
 	task.Notes = append(task.Notes, TaskNote{Author: author, Text: note, At: at})
+}
+
+func taskTrackingRunID(task string, started time.Time) string {
+	return hashToken(task + ":" + started.UTC().Format(time.RFC3339Nano))
 }

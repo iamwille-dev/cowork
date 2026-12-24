@@ -8,6 +8,7 @@ import { channelAgents, channelAgentIds, type ChannelAgent } from './mastra/chan
 import { api } from './app/components/api';
 import { ManagedConnections, type AgentGrants } from './app/components/managed-connections';
 import { SettingsAgents } from './app/components/settings-agents';
+import { SocialConnections } from './app/components/social-connections';
 import { MemberList, TeamInvitations } from './app/components/settings-team';
 import type { TeamInvitation, TeamInvitationResult, TeamMember, TeamRole } from './app/lib/team';
 import type { AgentMemory, AgentMemoryUpdate, AgentSetup, AgentUpdate, WorkspaceAgent } from './app/lib/workspace-agents';
@@ -555,6 +556,9 @@ export function Settings(props: SettingsProps) {
         {active === 'agent-connection' && (
           <>
             <SettingsIntro title="Agent Connections" description="Manage connected accounts and grant access to your agents. Use connected apps in conversations without guest access." />
+            {props.owner && <SettingsGroup id="social-connection-settings" title="Social accounts">
+              <SocialConnections agents={props.agents} />
+            </SettingsGroup>}
             {props.owner && props.managedConnections && (
               <SettingsGroup id="connected-apps-settings" title="Connected apps">
                 <ManagedConnections enabled agents={props.managedConnections.agents}

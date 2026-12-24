@@ -10,6 +10,10 @@ import (
 
 type slackThread struct {
 	Installation, Conversation string
+	Agent, SharedState         string `json:",omitempty"`
+	BindingID                  string `json:",omitempty"`
+	FromWeb                    bool   `json:",omitempty"`
+	PrivateSlackUser           string `json:",omitempty"`
 }
 
 var slackPublicThread = regexp.MustCompile(`^slack:C[A-Z0-9]+:[0-9]+\.[0-9]+$`)
@@ -48,7 +52,7 @@ func slackGmailDigestOwner(d *database, space *Workspace, actor channelActor) (A
 func slackAgent(space *Workspace, agent string) (workspaceAgent, bool) {
 	if id, managed := strings.CutPrefix(agent, "agent:"); managed {
 		active, ok := space.agent(id)
-		return active, id != "" && ok && active.Channel == "slack"
+		return active, id != "" && ok
 	}
 	role := channelAgentRole(space, agent)
 	for _, candidate := range space.Agents {
@@ -90,6 +94,10 @@ func recordSlackTurn(w http.ResponseWriter, d *database, space *Workspace, actor
 		return
 	}
 	thread := boundSlackThread(space, actor)
+	if thread != nil && thread.Slack.SharedState != "" {
+		fail(w, http.StatusConflict, "Use the canonical shared conversation.")
+		return
+	}
 	if thread == nil {
 		if input.Reply {
 			fail(w, http.StatusNotFound, "Slack conversation not found.")

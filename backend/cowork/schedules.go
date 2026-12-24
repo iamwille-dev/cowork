@@ -28,7 +28,7 @@ func scheduleTask(w http.ResponseWriter, r *http.Request, d *database, a Account
 }
 
 func saveTaskSchedule(ctx context.Context, w http.ResponseWriter, d *database, a Account, space *Workspace, input taskSchedule, fallback workspaceAgent) *Task {
-	if threadMessages(space, input.ThreadID) == nil {
+	if !space.threadVisibleTo(input.ThreadID, a.ID) {
 		fail(w, 404, "Conversation not found.")
 		return nil
 	}
@@ -82,8 +82,8 @@ func saveTaskSchedule(ctx context.Context, w http.ResponseWriter, d *database, a
 	}
 	task := Task{
 		ID: key(), Title: title, Brief: brief, Author: a.Name, Status: "Scheduled", Repository: strings.TrimSpace(input.Repository), UI: input.UI,
-		MemoryMemberID: a.ID,
-		ThreadID:       input.ThreadID, AgentID: agent.ID, AgentRole: agent.Role, ScheduledFor: &due, ScheduledTimeZone: location.String(),
+		MemoryMemberID: a.ID, PrivateMemberID: space.privateThreadOwner(input.ThreadID),
+		ThreadID: input.ThreadID, AgentID: agent.ID, AgentRole: agent.Role, ScheduledFor: &due, ScheduledTimeZone: location.String(),
 	}
 	if input.Recurrence != "" {
 		task.Recurrence, task.RecurrenceStart = input.Recurrence, &due

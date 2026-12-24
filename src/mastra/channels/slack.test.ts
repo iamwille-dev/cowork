@@ -29,6 +29,12 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
   let exchanges = 0;
   let reminderWrites = 0;
   let digestWrites = 0;
+  let sharedState = '';
+  let privateState = '';
+  let privateMessages = 0;
+  let reconcileMetadata: string | undefined;
+  let sharedMessages = 0;
+  let sharedInstallation = '';
   const localDigestDue = '2099-07-01T07:00';
   const digestDue = '2099-07-01T11:00:00Z';
   const due = new Date(Date.now() + 3_600_000).toISOString();
@@ -168,12 +174,22 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       case '/api/chat.postMessage': {
         const token = new Headers(init?.headers).get('authorization');
         customPosts.set(token, init?.body as URLSearchParams);
-        if (token === 'Bearer token-Atlas') return Response.json({ ok: false, error: 'missing_scope' });
+        if (token === 'Bearer token-Atlas' && (init?.body as URLSearchParams).has('username')) return Response.json({ ok: false, error: 'missing_scope' });
         posted.push(token ?? undefined);
         return Response.json({ ok: true, ts: '1700000001.000001' });
       }
-      case '/api/conversations.info':
-        return Response.json({ ok: true, channel: { name: 'workspace', is_channel: true, is_private: url.searchParams.get('channel') === 'CPRIVATE' } });
+      case '/api/conversations.info': {
+        const channel = url.searchParams.get('channel') || (init?.body as URLSearchParams)?.get?.('channel') || '';
+        if (channel === 'DPRIVATECOWORK') return Response.json({ ok: true, channel: { is_im: true, user: 'UMEMBER' } });
+        return Response.json({ ok: true, channel: { name: 'workspace', is_channel: true, is_private: ['CPRIVATE', 'GSHARED'].includes(channel) } });
+      }
+      case '/api/conversations.replies':
+        if (reconcileMetadata) return Response.json({ ok: true, messages: [{ ts: '1700000001.000001', user: 'UBOTATLAS', metadata: JSON.parse(reconcileMetadata) }] });
+        return Response.json({ ok: true, messages: [] });
+      case '/internal/channel-tools/slack-lifecycle':
+        return Response.json({ ok: true });
+      case '/api/conversations.members':
+        return Response.json({ ok: true, members: ['UMEMBER', 'UBOTATLAS'], response_metadata: { next_cursor: '' } });
       case '/internal/channel-tools/available': {
         const actor = JSON.parse(String(init?.body));
         return Response.json({ agentID: actor.AgentInstance ?? 'developer' });
@@ -220,6 +236,40 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       }
       case '/internal/channel-tools/slack-message':
         return Response.json({ Sync: true });
+      case '/internal/channel-tools/shared-slack/status':
+        { const conversation = JSON.parse(String(init?.body)).Conversation; return Response.json({ State: conversation.includes('GSHARED') ? sharedState : conversation.includes('DPRIVATECOWORK') ? privateState : '' }); }
+      case '/internal/channel-tools/shared-slack/link': {
+        const payload = JSON.parse(String(init?.body));
+        assert.equal(payload.VerifiedSlackEmail, 'owner@example.test');
+        assert.deepEqual(payload.Data.Audience, ['owner@example.test']);
+        assert.equal(payload.Data.LinkCode, 'a'.repeat(48));
+        assert.equal(payload.Data.Text, '');
+        if (payload.Conversation.includes('DPRIVATECOWORK')) {
+          assert.equal(payload.Data.ParticipantID, 'UMEMBER');
+          privateState = 'pending';
+          return Response.json({ State: privateState, ThreadID: 'c'.repeat(48) });
+        }
+        sharedState = 'pending';
+        return Response.json({ State: sharedState, ThreadID: 'b'.repeat(48) });
+      }
+      case '/internal/channel-tools/shared-slack/message': {
+        const payload = JSON.parse(String(init?.body));
+        assert.equal(payload.VerifiedSlackEmail, 'owner@example.test');
+        assert.deepEqual(payload.Data.Audience, ['owner@example.test']);
+        if (payload.Conversation.includes('DPRIVATECOWORK')) {
+          assert.equal(payload.Data.ParticipantID, 'UMEMBER');
+          privateMessages++;
+          return Response.json({ ThreadID: 'c'.repeat(48) });
+        }
+        sharedMessages++;
+        sharedInstallation = payload.Installation;
+        return Response.json({ ThreadID: 'b'.repeat(48) });
+      }
+      case '/internal/channel-tools/shared-slack/delivery': {
+        const payload = JSON.parse(String(init?.body));
+        assert.deepEqual(payload.Data.Audience, ['owner@example.test']);
+        return Response.json({ authorized: payload.Data.ID === 'approved-message' });
+      }
       case '/internal/channel-tools/memory': {
         const actor = JSON.parse(String(init?.body));
         assert.equal(actor.VerifiedSlackEmail, 'owner@example.test');
@@ -315,7 +365,7 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
   t.mock.method(agentRequestClassifier, 'decide', async ({ state }: { state: unknown }) => ({
     answers: { role: { type: 'choice', choice: JSON.stringify(state).includes('Draft a sales email') ? 'Sales Lead' : 'shared' } },
   }));
-  const { createSlackHandler } = await import('./slack.ts');
+  const { createSlackHandler, deliverSharedSlackMessage } = await import('./slack.ts');
   const handler = createSlackHandler(mastra, true);
   const canonical = '/api/agents/developer/channels/slack/webhook';
   assert.equal(mastra.getAgent('Developer'), developer);
@@ -505,6 +555,17 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
     assert.equal(status.appId, pending.app.app);
     assert.equal(status.needsVerification, false);
     const registered = mastra.getAgent(agent.Role);
+    if (index === 0) {
+      t.mock.method(registered, 'generate', async (brief: string, options: { system: string; activeTools: string[] }) => {
+        assert.equal(brief, 'Draft\n\nDraft the brief');
+        assert.match(options.system, /The execution worker has these tools: none/);
+        assert.deepEqual(options.activeTools, []);
+        return {
+          finishReason: 'stop',
+          object: { blocker: null, steps: [{ description: 'Draft the brief.', dependsOn: [], tools: [] }] },
+        };
+      });
+    }
     const registeredChannels = registered.getChannels()!;
     const webhook = registeredChannels.handleWebhookEvent.bind(registeredChannels);
     t.mock.method(registeredChannels, 'handleWebhookEvent', (platform: string, req: Request) =>
@@ -633,6 +694,52 @@ test('Slack provisions named apps and routes managed and legacy installs to regi
       assert.equal(customPosts.get('Bearer ' + pending.app.token)?.get('markdown_text'),
         'Task created: Build Next.js landing page · Blocked. A Next.js runner is required.');
 
+    } else {
+      const linkMessage = event(pending.app, 'GSHARED');
+      linkMessage.event_id += '-link';
+      linkMessage.event.ts = '1700000000.000021';
+      linkMessage.event.text = '<@' + pending.app.bot + '> link this conversation to Cowork ' + 'a'.repeat(48);
+      const before: number = modelCalls.length;
+      assert.equal((await send(pending.app.webhook, linkMessage, pending.app.secret)).status, 200);
+      await Promise.all(turns);
+      assert.equal(sharedState, 'pending');
+      assert.equal(modelCalls.length, before);
+      sharedState = 'active';
+      const followUp = { ...linkMessage, event_id: linkMessage.event_id + '-followup', event: {
+        type: 'message', channel_type: 'group', user: 'UMEMBER', channel: 'GSHARED',
+        text: 'Continue the campaign', thread_ts: linkMessage.event.ts, ts: '1700000000.000022',
+      } };
+      assert.equal((await send(pending.app.webhook, followUp, pending.app.secret)).status, 200);
+      await Promise.all(turns);
+      assert.equal(sharedMessages, 1);
+      assert.equal(modelCalls.length, before, 'canonical backend is responsible for generating the reply');
+      const outbound = {
+        WorkspaceID: workspace, ThreadID: 'b'.repeat(48), AgentID: agent.ID, Agent: ('agent:' + agent.ID) as `agent:${string}`,
+        Installation: sharedInstallation, Conversation: 'slack:GSHARED:' + linkMessage.event.ts,
+        MessageID: 'approved-message', Text: 'Message from Cowork', Author: 'Workspace member', AgentMessage: false,
+      };
+      assert.equal((await deliverSharedSlackMessage(outbound)).DeliveryStatus, 'confirmed');
+      assert.equal(customPosts.get('Bearer ' + pending.app.token)?.get('text'), 'Workspace member (Cowork): Message from Cowork');
+      const delivered: number = posted.length;
+      assert.equal((await deliverSharedSlackMessage({ ...outbound, MessageID: 'revoked-message' })).DeliveryStatus, 'blocked');
+      assert.equal(posted.length, delivered);
+      reconcileMetadata = customPosts.get('Bearer ' + pending.app.token)?.get('metadata') ?? undefined;
+      assert.ok(reconcileMetadata);
+      assert.equal((await deliverSharedSlackMessage({ ...outbound, Reconcile: true })).DeliveryStatus, 'confirmed');
+      assert.equal(posted.length, delivered, 'reconciliation must not repost');
+      reconcileMetadata = undefined;
+      const dmLink = { ...linkMessage, event_id: linkMessage.event_id + '-dm', event: {
+        type: 'message', channel_type: 'im', user: 'UMEMBER', channel: 'DPRIVATECOWORK',
+        ts: '1700000000.000023', text: 'link this conversation to Cowork ' + 'a'.repeat(48),
+      } };
+      assert.equal((await send(pending.app.webhook, dmLink, pending.app.secret)).status, 200);
+      await Promise.all(turns);
+      assert.equal(privateState, 'pending');
+      privateState = 'active';
+      assert.equal((await send(pending.app.webhook, { ...dmLink, event_id: dmLink.event_id + '-followup', event: { ...dmLink.event, ts: '1700000000.000024', text: 'Private campaign' } }, pending.app.secret)).status, 200);
+      await Promise.all(turns);
+      assert.equal(privateMessages, 1);
+      assert.equal(modelCalls.length, before, 'linked DM uses the canonical backend');
     }
   }
   assert.equal(rotations, 1);

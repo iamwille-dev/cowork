@@ -199,3 +199,31 @@ func TestSocialConnectionsOAuthAndMCP(t *testing.T) {
 		t.Fatal("Instagram token refresh was not persisted")
 	}
 }
+
+func TestMigratedMetaAccountCannotBeRecreatedByLegacyOAuth(t *testing.T) {
+	db := testGatewayDB(t)
+	a := &app{db: db, key: testGatewayKey(t)}
+	ctx := context.Background()
+	if _, err := db.Exec(`INSERT INTO cowork_social_migrations(owner_id,kind,social_subject,legacy_connection_id,cowork_account_id)
+		VALUES('owner','instagram','101','retired','new-resource')`); err != nil {
+		t.Fatal(err)
+	}
+	migrated := socialAccount{subject: "101", label: "Retired account", credential: socialCredential{Token: "fixture"}}
+	other := socialAccount{subject: "102", label: "Other account", credential: socialCredential{Token: "fixture"}}
+	if err := a.saveSocialAccounts(ctx, "instagram", "owner", []socialAccount{migrated}); err == nil {
+		t.Fatal("Legacy OAuth reactivated a migrated account")
+	}
+	if err := a.saveSocialAccounts(ctx, "instagram", "owner", []socialAccount{migrated, other}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.saveSocialAccounts(ctx, "instagram", "different-owner", []socialAccount{migrated}); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM connections WHERE owner_id='owner' AND kind='instagram' AND social_subject='101'`).Scan(&count); err != nil || count != 0 {
+		t.Fatal("Migrated row returned", count, err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM connections`).Scan(&count); err != nil || count != 2 {
+		t.Fatal("Other accounts were affected", count, err)
+	}
+}

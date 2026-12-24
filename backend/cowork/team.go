@@ -196,6 +196,7 @@ func teamAPI(w http.ResponseWriter, r *http.Request, d *database, account Accoun
 		token := teamInvitePrefix + key()
 		id := hashToken(token)
 		space.TeamInvitations[id] = teamInvitation{Email: email, Role: input.Role, Expires: now.Add(teamInviteLifetime), InviterID: account.ID}
+		d.trackUser("member_invited", id, space, account, "", "", "web", id, map[string]any{"role": strings.ToLower(input.Role)})
 		if saveTeamChange(w, d) {
 			jsonReply(w, http.StatusCreated, map[string]any{"id": id, "token": token, "email": email, "inviter": account.Name, "invites": teamInvitations(space, now)})
 		}

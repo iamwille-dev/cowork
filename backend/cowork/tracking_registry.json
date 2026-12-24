@@ -1,0 +1,1582 @@
+{
+  "signup_completed": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "auth_method": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "workspace_created": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "entrypoint": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "member_invited": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "role": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "membership_accepted": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "role": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "integration_connect_started": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "connection_attempt_id": {
+        "type": "string",
+        "required": true
+      },
+      "account_type_requested": {
+        "type": "string",
+        "required": false
+      }
+    }
+  },
+  "integration_connected": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "connection_attempt_id": {
+        "type": "string",
+        "required": true
+      },
+      "connection_id": {
+        "type": "string",
+        "required": true
+      },
+      "resource_count": {
+        "type": "integer",
+        "minimum": 0,
+        "required": false
+      },
+      "connection_method": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "managed_oauth",
+          "custom_oauth",
+          "legacy_oauth",
+          "unknown_oauth"
+        ]
+      },
+      "is_reconnect": {
+        "type": "boolean",
+        "required": true
+      }
+    }
+  },
+  "integration_connect_failed": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "connection_attempt_id": {
+        "type": "string",
+        "required": true
+      },
+      "error_code": {
+        "type": "string",
+        "required": true
+      },
+      "stage": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "initiation",
+          "authorization",
+          "callback_verification",
+          "expired",
+          "cancelled"
+        ]
+      }
+    }
+  },
+  "integration_reauth_required": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "connection_id": {
+        "type": "string",
+        "required": true
+      },
+      "reason_code": {
+        "type": "string",
+        "required": true
+      },
+      "health_state": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "degraded",
+          "expired",
+          "revoked"
+        ]
+      }
+    }
+  },
+  "integration_disconnected": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "connection_id": {
+        "type": "string",
+        "required": true
+      },
+      "reason_code": {
+        "type": "string",
+        "required": true
+      },
+      "cleanup_state": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "pending",
+          "confirmed",
+          "failed",
+          "not_required"
+        ]
+      }
+    }
+  },
+  "tool_call_completed": {
+    "schema_version": 2,
+    "source": "worker",
+    "properties": {
+      "run_id": {
+        "type": "string",
+        "required": true
+      },
+      "tool_name": {
+        "type": "string",
+        "required": true
+      },
+      "side_effect_class": {
+        "type": "string",
+        "required": true
+      },
+      "status": {
+        "type": "string",
+        "required": true
+      },
+      "duration_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "error_code": {
+        "type": "string",
+        "required": false
+      },
+      "tool_attempt_id": {
+        "type": "string",
+        "required": true
+      },
+      "account_id": {
+        "type": "string",
+        "required": false
+      },
+      "platform": {
+        "type": "string",
+        "required": false,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "cost_usd": {
+        "type": "number",
+        "minimum": 0,
+        "required": false
+      }
+    }
+  },
+  "safety_incident_opened": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "incident_id": {
+        "type": "string",
+        "required": true
+      },
+      "severity": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "info",
+          "low",
+          "medium",
+          "high",
+          "critical"
+        ]
+      },
+      "incident_class": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "cross_tenant_access",
+          "cross_audience_exposure",
+          "unauthorized_connection_access",
+          "unauthorized_publication",
+          "duplicate_publication",
+          "duplicate_agent_turn",
+          "unauthorized_reply",
+          "unauthorized_spend",
+          "credential_exposure",
+          "other"
+        ]
+      },
+      "operation_id": {
+        "type": "string",
+        "required": false
+      },
+      "related_entity_ref": {
+        "type": "string",
+        "required": false
+      }
+    }
+  },
+  "safety_incident_resolved": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "incident_id": {
+        "type": "string",
+        "required": true
+      },
+      "severity": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "info",
+          "low",
+          "medium",
+          "high",
+          "critical"
+        ]
+      },
+      "resolution_code": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "data_quality_check_completed": {
+    "schema_version": 2,
+    "source": "worker",
+    "properties": {
+      "check_name": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "schema_validity",
+          "outbox_reconciliation",
+          "connection_attempt_reconciliation",
+          "inbound_deduplication",
+          "turn_uniqueness",
+          "delivery_reconciliation",
+          "authorization_isolation",
+          "publish_operation_reconciliation",
+          "metric_coverage",
+          "metric_freshness",
+          "provider_correction_replay",
+          "test_traffic_exclusion"
+        ]
+      },
+      "status": {
+        "type": "string",
+        "required": true
+      },
+      "expected_count": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "observed_count": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "window_start": {
+        "type": "string",
+        "required": true
+      },
+      "window_end": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "event_delivery_failed": {
+    "schema_version": 2,
+    "source": "worker",
+    "properties": {
+      "event_name": {
+        "type": "string",
+        "required": true
+      },
+      "error_code": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "social_agent_enabled": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "enrollment_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "new_agent",
+          "existing_agent",
+          "replacement_agent"
+        ]
+      }
+    }
+  },
+  "social_resource_selected": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "connection_id": {
+        "type": "string",
+        "required": true
+      },
+      "account_id": {
+        "type": "string",
+        "required": true
+      },
+      "account_type": {
+        "type": "string",
+        "required": true
+      },
+      "capabilities": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "required": true
+      }
+    }
+  },
+  "social_grant_changed": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "account_id": {
+        "type": "string",
+        "required": true
+      },
+      "grant_id": {
+        "type": "string",
+        "required": true
+      },
+      "decision": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "granted",
+          "updated",
+          "revoked"
+        ]
+      },
+      "operation_classes": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "read",
+            "publish_approved",
+            "reply_approved"
+          ]
+        },
+        "required": true
+      },
+      "reason_code": {
+        "type": "string",
+        "required": false
+      }
+    }
+  },
+  "social_capability_verified": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "account_id": {
+        "type": "string",
+        "required": true
+      },
+      "capability": {
+        "type": "string",
+        "required": true
+      },
+      "status": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "verified",
+          "limited",
+          "unavailable",
+          "unverified"
+        ]
+      },
+      "verification_source": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "live_test",
+          "provider_scope_check",
+          "manual_review"
+        ]
+      },
+      "reason_code": {
+        "type": "string",
+        "required": false
+      }
+    }
+  },
+  "social_resource_disconnected": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "connection_id": {
+        "type": "string",
+        "required": true
+      },
+      "account_id": {
+        "type": "string",
+        "required": true
+      },
+      "reason_code": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "social_read_completed": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": false,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "account_id": {
+        "type": "string",
+        "required": false
+      },
+      "read_id": {
+        "type": "string",
+        "required": true
+      },
+      "operation": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "list_social_accounts",
+          "list_social_posts",
+          "get_social_post_metrics",
+          "get_social_account_metrics"
+        ]
+      },
+      "status": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "succeeded",
+          "partial",
+          "failed",
+          "blocked"
+        ]
+      },
+      "result_count": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "duration_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "pagination_complete": {
+        "type": "boolean",
+        "required": true
+      },
+      "error_code": {
+        "type": "string",
+        "required": false
+      }
+    }
+  },
+  "social_action_blocked": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "operation_class": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "read",
+          "publish",
+          "reply",
+          "account_management"
+        ]
+      },
+      "account_id": {
+        "type": "string",
+        "required": false
+      },
+      "platform": {
+        "type": "string",
+        "required": false,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "reason_code": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "unverified_actor",
+          "workspace_mismatch",
+          "agent_unavailable",
+          "grant_missing",
+          "account_revoked",
+          "capability_unavailable",
+          "approval_required",
+          "policy_denied",
+          "invalid_target",
+          "other"
+        ]
+      }
+    }
+  },
+  "legacy_social_connection_migrated": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook"
+        ]
+      },
+      "account_id": {
+        "type": "string",
+        "required": true
+      },
+      "connection_id": {
+        "type": "string",
+        "required": true
+      },
+      "legacy_connection_ref": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "social_resource_discovery_finished": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "connection_id": {
+        "type": "string",
+        "required": true
+      },
+      "discovery_id": {
+        "type": "string",
+        "required": true
+      },
+      "status": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "succeeded",
+          "partial",
+          "failed"
+        ]
+      },
+      "resource_count": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "error_code": {
+        "type": "string",
+        "required": false
+      }
+    }
+  },
+  "integration_cleanup_finished": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "instagram",
+          "facebook",
+          "tiktok",
+          "linkedin"
+        ]
+      },
+      "connector": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "composio",
+          "legacy_meta"
+        ]
+      },
+      "connection_id": {
+        "type": "string",
+        "required": true
+      },
+      "cleanup_attempt_id": {
+        "type": "string",
+        "required": true
+      },
+      "status": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "confirmed",
+          "retryable_failure",
+          "failed",
+          "unknown"
+        ]
+      },
+      "error_code": {
+        "type": "string",
+        "required": false
+      }
+    }
+  },
+  "agent_run_started": {
+    "schema_version": 2,
+    "source": "worker",
+    "properties": {
+      "run_id": {
+        "type": "string",
+        "required": true
+      },
+      "agent_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "social_media",
+          "developer",
+          "product_manager",
+          "sales_lead",
+          "other"
+        ]
+      },
+      "trigger_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "chat",
+          "task",
+          "schedule",
+          "provider_event",
+          "internal"
+        ]
+      },
+      "workflow_version": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "agent_step_completed": {
+    "schema_version": 2,
+    "source": "worker",
+    "properties": {
+      "run_id": {
+        "type": "string",
+        "required": true
+      },
+      "step_id": {
+        "type": "string",
+        "required": true
+      },
+      "step_type": {
+        "type": "string",
+        "required": true
+      },
+      "status": {
+        "type": "string",
+        "required": true
+      },
+      "duration_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      }
+    }
+  },
+  "agent_run_waiting": {
+    "schema_version": 2,
+    "source": "worker",
+    "properties": {
+      "run_id": {
+        "type": "string",
+        "required": true
+      },
+      "wait_reason": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "agent_run_finished": {
+    "schema_version": 2,
+    "source": "worker",
+    "properties": {
+      "run_id": {
+        "type": "string",
+        "required": true
+      },
+      "agent_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "social_media",
+          "developer",
+          "product_manager",
+          "sales_lead",
+          "other"
+        ]
+      },
+      "status": {
+        "type": "string",
+        "required": true
+      },
+      "duration_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "step_count": {
+        "type": "integer",
+        "minimum": 0,
+        "required": false
+      },
+      "cost_usd": {
+        "type": "number",
+        "minimum": 0,
+        "required": false
+      },
+      "error_code": {
+        "type": "string",
+        "required": false
+      },
+      "cost_status": {
+        "type": "string",
+        "required": false,
+        "enum": [
+          "reported",
+          "unavailable"
+        ]
+      }
+    }
+  },
+  "model_invocation_completed": {
+    "schema_version": 2,
+    "source": "worker",
+    "properties": {
+      "run_id": {
+        "type": "string",
+        "required": true
+      },
+      "model_provider": {
+        "type": "string",
+        "required": true
+      },
+      "model_id": {
+        "type": "string",
+        "required": true
+      },
+      "prompt_version": {
+        "type": "string",
+        "required": true
+      },
+      "input_tokens": {
+        "type": "integer",
+        "minimum": 0,
+        "required": false
+      },
+      "output_tokens": {
+        "type": "integer",
+        "minimum": 0,
+        "required": false
+      },
+      "cost_usd": {
+        "type": "number",
+        "minimum": 0,
+        "required": false
+      },
+      "duration_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "status": {
+        "type": "string",
+        "required": true
+      },
+      "cost_status": {
+        "type": "string",
+        "required": false,
+        "enum": [
+          "reported",
+          "unavailable"
+        ]
+      }
+    }
+  },
+  "channel_installation_connected": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "installation_id": {
+        "type": "string",
+        "required": true
+      },
+      "destination_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "installation_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "new",
+          "migrated",
+          "reconnected"
+        ]
+      }
+    }
+  },
+  "channel_installation_disconnected": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "installation_id": {
+        "type": "string",
+        "required": true
+      },
+      "destination_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "reason_code": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "channel_identity_verified": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "identity_link_id": {
+        "type": "string",
+        "required": true
+      },
+      "installation_id": {
+        "type": "string",
+        "required": true
+      },
+      "destination_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "verification_method": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "verified_slack_email",
+          "signed_in_link",
+          "one_time_challenge"
+        ]
+      }
+    }
+  },
+  "channel_identity_revoked": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "identity_link_id": {
+        "type": "string",
+        "required": true
+      },
+      "installation_id": {
+        "type": "string",
+        "required": true
+      },
+      "destination_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "reason_code": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "conversation_created": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "audience_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "private_member",
+          "shared_team",
+          "guest_limited"
+        ]
+      },
+      "origin_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "web",
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "creation_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "new",
+          "migrated"
+        ]
+      }
+    }
+  },
+  "channel_linked": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "binding_id": {
+        "type": "string",
+        "required": true
+      },
+      "installation_id": {
+        "type": "string",
+        "required": true
+      },
+      "destination_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "audience_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "private_member",
+          "shared_team",
+          "guest_limited"
+        ]
+      }
+    }
+  },
+  "channel_unlinked": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "binding_id": {
+        "type": "string",
+        "required": true
+      },
+      "destination_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "reason_code": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "conversation_message_accepted": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "message_id": {
+        "type": "string",
+        "required": true
+      },
+      "source_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "web",
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "sequence_number": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "audience_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "private_member",
+          "shared_team",
+          "guest_limited"
+        ]
+      },
+      "attachment_count": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      }
+    }
+  },
+  "conversation_message_deduplicated": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "message_id": {
+        "type": "string",
+        "required": true
+      },
+      "source_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "web",
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "reason_code": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "duplicate_event",
+          "duplicate_message",
+          "bot_echo"
+        ]
+      }
+    }
+  },
+  "conversation_access_blocked": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "source_channel": {
+        "type": "string",
+        "required": false,
+        "enum": [
+          "web",
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "action": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "history_read",
+          "message_ingest",
+          "tool_access",
+          "turn_execute",
+          "delivery",
+          "binding",
+          "artifact_read"
+        ]
+      },
+      "reason_code": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "unverified_identity",
+          "workspace_mismatch",
+          "membership_revoked",
+          "audience_mismatch",
+          "installation_inactive",
+          "guest_restricted",
+          "external_shared_channel",
+          "binding_unavailable",
+          "other"
+        ]
+      }
+    }
+  },
+  "conversation_turn_claimed": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "turn_id": {
+        "type": "string",
+        "required": true
+      },
+      "message_id": {
+        "type": "string",
+        "required": true
+      },
+      "source_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "web",
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "sequence_number": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "attempt_number": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      }
+    }
+  },
+  "conversation_turn_completed": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "turn_id": {
+        "type": "string",
+        "required": true
+      },
+      "message_id": {
+        "type": "string",
+        "required": true
+      },
+      "reply_message_id": {
+        "type": "string",
+        "required": false
+      },
+      "status": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "succeeded",
+          "partial",
+          "blocked",
+          "failed",
+          "cancelled"
+        ]
+      },
+      "duration_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "error_code": {
+        "type": "string",
+        "required": false
+      }
+    }
+  },
+  "cross_channel_conversation_continued": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "message_id": {
+        "type": "string",
+        "required": true
+      },
+      "previous_message_id": {
+        "type": "string",
+        "required": true
+      },
+      "from_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "web",
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "to_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "web",
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "audience_type": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "private_member",
+          "shared_team",
+          "guest_limited"
+        ]
+      },
+      "elapsed_seconds": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      }
+    }
+  },
+  "message_delivery_queued": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "delivery_id": {
+        "type": "string",
+        "required": true
+      },
+      "message_id": {
+        "type": "string",
+        "required": true
+      },
+      "binding_id": {
+        "type": "string",
+        "required": true
+      },
+      "destination_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "message_kind": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "human",
+          "agent",
+          "system"
+        ]
+      }
+    }
+  },
+  "message_delivery_updated": {
+    "schema_version": 2,
+    "source": "server",
+    "properties": {
+      "delivery_id": {
+        "type": "string",
+        "required": true
+      },
+      "message_id": {
+        "type": "string",
+        "required": true
+      },
+      "binding_id": {
+        "type": "string",
+        "required": true
+      },
+      "destination_channel": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "slack",
+          "telegram",
+          "sms"
+        ]
+      },
+      "attempt_number": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "status": {
+        "type": "string",
+        "required": true,
+        "enum": [
+          "sending",
+          "confirmed",
+          "retryable_failure",
+          "failed",
+          "unknown",
+          "blocked",
+          "cancelled"
+        ]
+      },
+      "elapsed_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "required": true
+      },
+      "error_code": {
+        "type": "string",
+        "required": false
+      }
+    }
+  }
+}

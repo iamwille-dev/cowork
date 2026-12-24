@@ -6,8 +6,8 @@ import { WorkspaceOverview } from './app/components/overview';
 import { Select } from './app/components/select';
 import { ChatBubbleLeftIcon, PaperClipIcon, MagnifyingGlassIcon, CheckCircleIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 
-export type Message = { Author: string; Text: string; At: string; SenderID?: string; Agent?: boolean; ApprovalIDs?: string[] };
-export type Thread = { ID: string; Title: string; Author: string; AgentID?: string; CreatedAt?: string; TelegramTopic?: string; Slack?: object; Messages?: Message[] };
+export type Message = { Author: string; Text: string; At: string; SenderID?: string; Agent?: boolean; ApprovalIDs?: string[]; ID?: string; Origin?: string; TurnState?: string; SlackDelivery?: string; DeliveryBindingID?: string; DeliveryRetrySafe?: boolean };
+export type Thread = { ID: string; Title: string; Author: string; AgentID?: string; PrivateMemberID?: string; CreatedAt?: string; TelegramTopic?: string; Slack?: { SharedState?: string; BindingID?: string }; Messages?: Message[] };
 export const threadRoute = (id: string) => '/conversations/' + (id || 'workspace');
 type Artifact = { Name: string; URL: string };
 type Task = { ID: string; Title: string; Status: string; ThreadID?: string; Artifacts?: Artifact[] };
@@ -105,7 +105,7 @@ export function ConversationIndex({ threads, tasks, role, open }: ConversationDa
               <div className="inbox-thread-main">
                 <span className="inbox-thread-icon" aria-hidden="true"><ChatBubbleLeftIcon className="size-5" /></span>
                 <div className="inbox-thread-text">
-                  <Link href={threadRoute(thread.ID)} prefetch={false} className="discussion-title">{thread.Title}</Link>
+                  <Link href={threadRoute(thread.ID)} prefetch={false} className="discussion-title">{thread.Title}{thread.PrivateMemberID && <span className="ml-2 text-xs text-[var(--muted)]">Private</span>}</Link>
                   <p>{latest ? <><strong>{latest.Author}:</strong> {latest.Text}</> : 'No messages yet'}</p>
                 </div>
                 <div className="inbox-thread-meta">

@@ -28,7 +28,7 @@ func makeGuestInvite(w http.ResponseWriter, d *database, space *Workspace, issue
 		fail(w, 400, "Enter a valid email address.")
 		return
 	}
-	if threadMessages(space, threadID) == nil {
+	if !space.threadVisibleTo(threadID, issuerID) || space.privateThreadOwner(threadID) != "" {
 		fail(w, 404, "Conversation not found.")
 		return
 	}
@@ -99,7 +99,7 @@ func guestSession(w http.ResponseWriter, r *http.Request, d *database, route str
 			return
 		}
 		space := d.Workspaces[grant.WorkspaceID]
-		if space == nil || threadMessages(space, grant.ThreadID) == nil {
+		if space == nil || threadMessages(space, grant.ThreadID) == nil || space.privateThreadOwner(grant.ThreadID) != "" {
 			fail(w, 404, "Conversation not found.")
 			return
 		}
@@ -133,7 +133,7 @@ func guestSession(w http.ResponseWriter, r *http.Request, d *database, route str
 		return
 	}
 	messages := threadMessages(space, grant.ThreadID)
-	if messages == nil {
+	if messages == nil || space.privateThreadOwner(grant.ThreadID) != "" {
 		fail(w, 404, "Conversation not found.")
 		return
 	}

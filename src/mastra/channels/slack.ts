@@ -9,7 +9,7 @@ import { MemoryStateAdapter } from '@chat-adapter/state-memory';
 import { createClient } from '@libsql/client';
 import type { Mastra } from '@mastra/core';
 import type { ActionChannelHandler, ChannelConfig, ChannelHandler } from '@mastra/core/channels';
-import { channelAgentInstance, recordSlackApprovalPrompt, resolveChannelApproval, respondFromChannel, saveSlackMessage, type ChannelActor, type ChannelMessage, type SlackAgentKey } from './tools.ts';
+import { channelAgentInstance, recordSlackApprovalPrompt, resolveChannelApproval, respondFromChannel, saveSlackMessage, sharedSlackOperation, type ChannelActor, type ChannelMessage, type SlackAgentKey } from './tools.ts';
 import { readApprovalAction, toolApprovalCard, type ChannelApprovalCard } from './tool-approvals.ts';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -66,6 +66,11 @@ function decrypt(encrypted: string, id: string) {
   return Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString('utf8');
 }
 
+class SlackRateLimit extends Error {
+  readonly retrySeconds: number;
+  constructor(retrySeconds: number) { super('Slack rate limited the request.'); this.retrySeconds = retrySeconds; }
+}
+
 async function slackApi<T>(method: string, data: Record<string, string>, token?: string, timeout = 10_000) {
   const response = await fetch(`https://slack.com/api/${method}`, {
     method: 'POST',
@@ -73,6 +78,7 @@ async function slackApi<T>(method: string, data: Record<string, string>, token?:
     body: new URLSearchParams(data),
     signal: AbortSignal.timeout(timeout),
   });
+  if (response.status === 429) throw new SlackRateLimit(Math.max(1, Number(response.headers.get('retry-after')) || 60));
   if (!response.ok) throw new Error('Slack API unavailable.');
   return await response.json() as T & { ok?: boolean; error?: string };
 }
@@ -146,6 +152,14 @@ function initialize() {
     'DELETE FROM cowork_slack_installations WHERE NOT EXISTS (SELECT 1 FROM cowork_slack_migrations WHERE version = 1)',
     'DELETE FROM cowork_slack_oauth WHERE NOT EXISTS (SELECT 1 FROM cowork_slack_migrations WHERE version = 1)',
     'INSERT OR IGNORE INTO cowork_slack_migrations VALUES (1)',
+    `CREATE TABLE IF NOT EXISTS cowork_slack_lifecycle (
+      id TEXT PRIMARY KEY, workspace TEXT NOT NULL, agent TEXT NOT NULL, installation TEXT NOT NULL,
+      state TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, occurred_at INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0
+    )`,
+    `INSERT OR IGNORE INTO cowork_slack_lifecycle(id,workspace,agent,installation,state,kind,reason,occurred_at)
+      SELECT installation_id || ':connected',workspace,agent,installation_id,'connected','migrated','',installed_at
+      FROM cowork_slack_agent_installations WHERE NOT EXISTS (SELECT 1 FROM cowork_slack_migrations WHERE version=2)`,
+    'INSERT OR IGNORE INTO cowork_slack_migrations VALUES (2)',
   ], 'write').catch((error: unknown) => { ready = undefined; throw error; });
   return ready;
 }
@@ -239,12 +253,19 @@ export function workspaceChannelConfig(role: Role): ChannelConfig {
     tools: false,
     handlers: {
       onDirectMessage: handle, onMention: handle, onSubscribedMessage: handle,
-      onMessage: handleTelegramMessage, onSlashCommand: handleTelegramCommand, onAction: handleAction,
+      onMessage: async (thread, message, defaultHandler, context) => {
+        if (delivery.getStore()) {
+          if ((message.raw as { thread_ts?: string })?.thread_ts) await handle(thread, message, defaultHandler, context);
+        } else {
+          await handleTelegramMessage(thread, message, defaultHandler, context);
+        }
+      }, onSlashCommand: handleTelegramCommand, onAction: handleAction,
     },
   };
 }
 
 export function createSlackHandler(mastra: Mastra, liveModel: boolean) {
+  startSlackLifecycle();
   const app = new Hono();
   for (const agent of ['', ...channelAgentIds] as const) {
     const apiPath = '/api/slack' + (agent ? '/' + agent : '');
@@ -311,7 +332,7 @@ function createIntegration(app: Hono, mastra: Mastra, settings: NonNullable<Retu
           if (!result.ok && !['token_revoked', 'account_inactive', 'invalid_auth', 'not_authed'].includes(result.error ?? '')) {
             return c.json({ error: 'Slack could not remove this agent. Try again or remove the app in Slack.' }, 502);
           }
-          await slackDatabase().execute({ sql: 'DELETE FROM cowork_slack_agent_installations WHERE installation_id = ?', args: [id] });
+          await removeSlackInstallation(id, 'administrator_disconnected');
         }
         return c.json({ available: liveModel, status: 'disconnected' });
       }
@@ -371,7 +392,7 @@ type InstalledOAuth = { team: { id: string; name?: string }; access_token: strin
 
 async function saveInstallation(agent: SlackAgentKey, workspace: string, role: string, result: InstalledOAuth) {
   const id = randomBytes(24).toString('hex');
-  const saved = await slackDatabase().execute({
+  const [saved] = await slackDatabase().batch([{
     sql: `INSERT INTO cowork_slack_agent_installations
       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
       WHERE NOT EXISTS (
@@ -383,8 +404,52 @@ async function saveInstallation(agent: SlackAgentKey, workspace: string, role: s
     args: [agent, workspace, result.team.id, result.team.name || result.team.id, result.bot_user_id,
       encrypt(result.access_token, id), role, id, Date.now(), workspace, result.team.id, result.team.id, workspace,
       workspace, result.team.id, result.team.id, workspace],
-  });
+  }, {
+    sql: `INSERT OR IGNORE INTO cowork_slack_lifecycle(id,workspace,agent,installation,state,kind,reason,occurred_at)
+      SELECT installation_id || ':connected',workspace,agent,installation_id,'connected','new','',installed_at
+      FROM cowork_slack_agent_installations WHERE installation_id=?`, args:[id],
+  }], 'write');
+  void flushSlackLifecycle();
   return Boolean(saved.rowsAffected);
+}
+
+async function removeSlackInstallation(id:string, reason:string) {
+  await slackDatabase().batch([{
+    sql: `INSERT OR IGNORE INTO cowork_slack_lifecycle(id,workspace,agent,installation,state,kind,reason,occurred_at)
+      SELECT installation_id || ':disconnected',workspace,agent,installation_id,'disconnected','',?,?
+      FROM cowork_slack_agent_installations WHERE installation_id=?`,args:[reason,Date.now(),id],
+  },{sql:'DELETE FROM cowork_slack_agent_installations WHERE installation_id=?',args:[id]}],'write');
+  void flushSlackLifecycle();
+}
+
+let lifecycleFlushing=false;
+async function flushSlackLifecycle() {
+  if (!workerSettings || lifecycleFlushing) return;
+  lifecycleFlushing=true;
+  try {
+    await initialize();
+    const {rows}=await slackDatabase().execute('SELECT * FROM cowork_slack_lifecycle WHERE sent=0 ORDER BY occurred_at,id LIMIT 25');
+    const key=process.env.MASTRA_ENCRYPTION_KEY?.trim() ?? '';
+    const secret=createHash('sha256').update('cowork-slack-tools\0').update(key).digest('hex');
+    for (const row of rows) {
+      const response=await fetch('http://127.0.0.1:4000/internal/channel-tools/slack-lifecycle',{
+        method:'POST', headers:{'Content-Type':'application/json',Authorization:'Bearer '+secret},
+        body:JSON.stringify({WorkspaceID:row.workspace,Channel:'slack',Agent:row.agent,Installation:row.installation,SenderID:'lifecycle',
+          Data:{State:row.state,Kind:row.kind,Reason:row.reason,At:new Date(Number(row.occurred_at)).toISOString()}}),
+        signal:AbortSignal.timeout(5000),
+      });
+      if (!response.ok && response.status!==410) break;
+      await slackDatabase().execute({sql:'UPDATE cowork_slack_lifecycle SET sent=1 WHERE id=?',args:[String(row.id)]});
+    }
+  } catch { // Keep outbox entries pending for the next worker poll.
+  } finally { lifecycleFlushing=false; }
+}
+let lifecycleTimer:ReturnType<typeof setInterval>|undefined;
+function startSlackLifecycle() {
+  if (!workerSettings || lifecycleTimer) return;
+  lifecycleTimer=setInterval(()=>void flushSlackLifecycle(),15000);
+  lifecycleTimer.unref();
+  void flushSlackLifecycle();
 }
 
 function oauthCredentials(settings: SlackApp) {
@@ -674,7 +739,7 @@ function registerManagedSlack(app: Hono, mastra: Mastra, liveModel: boolean, ori
           if (!result.ok && !['token_revoked', 'account_inactive', 'invalid_auth', 'not_authed'].includes(result.error ?? '')) {
             return c.json({ error: 'Slack could not remove this agent. Try again or remove the app in Slack.' }, 502);
           }
-          await db.execute({ sql: 'DELETE FROM cowork_slack_agent_installations WHERE installation_id = ?', args: [id] });
+          await removeSlackInstallation(id, 'administrator_disconnected');
         }
         return c.json({ available: liveModel, status: 'disconnected' });
       }
@@ -817,7 +882,7 @@ async function receiveSlackEvent(c: Context, settings: SlackApp, mastra: Mastra,
   const id = String(row.installation_id);
   if (payload.event?.type === 'app_uninstalled') {
     if (Number(row.installed_at) < (Number(payload.event_time) + 1) * 1000) {
-      await slackDatabase().execute({ sql: 'DELETE FROM cowork_slack_agent_installations WHERE installation_id = ?', args: [id] });
+      await removeSlackInstallation(id, 'app_uninstalled');
     }
     return c.json({ ok: true });
   }
@@ -864,6 +929,127 @@ async function slackWorkspaceUser(team: string, token: string, userId: string) {
   if (identity?.ok && user?.id === userId && (user.team_id ?? user.team) === team &&
       !user.is_stranger && !user.is_external && !user.suspended && !user.is_bot &&
       !user.is_restricted && !user.is_ultra_restricted && !user.deleted) return user;
+}
+
+async function sharedSlackAudience(team: string, token: string, channel: string, botUser: string) {
+  const response = await slackApi<{ channel?: {
+    name?: string; is_private?: boolean; is_channel?: boolean; is_group?: boolean; is_im?: boolean; is_mpim?: boolean; user?: string;
+    is_shared?: boolean; is_ext_shared?: boolean; is_org_shared?: boolean; is_pending_ext_shared?: boolean; is_archived?: boolean;
+  } }>('conversations.info', { channel }, token);
+  const details = response.channel;
+  if (/^D[A-Z0-9]+$/.test(channel)) {
+    if (!response.ok || !details?.is_im || details.is_mpim || !details.user || details.user === botUser ||
+        details.is_shared || details.is_ext_shared || details.is_org_shared || details.is_pending_ext_shared || details.is_archived) {
+      throw new Error('Use a verified one-to-one Slack direct message.');
+    }
+    const member = await slackWorkspaceUser(team, token, details.user);
+    if (!member?.is_email_confirmed || typeof member.profile?.email !== 'string') throw new Error('Slack identity unavailable.');
+    return { emails: [member.profile.email], title: 'Private Slack conversation', participantId: details.user };
+  }
+  if (!response.ok || !details?.is_private || (!details.is_channel && !details.is_group) ||
+      details.is_shared || details.is_ext_shared || details.is_org_shared || details.is_pending_ext_shared || details.is_archived) {
+    throw new Error('Use an internal private Slack channel for shared Cowork conversations.');
+  }
+  const members = new Set<string>();
+  let botPresent = false;
+  let cursor = '';
+  do {
+    const page = await slackApi<{ members?: string[]; response_metadata?: { next_cursor?: string } }>(
+      'conversations.members', { channel, limit: '100', ...(cursor && { cursor }) }, token);
+    if (!page.ok || !Array.isArray(page.members)) throw new Error('Slack channel membership could not be verified.');
+    for (const member of page.members) {
+      if (member === botUser) botPresent = true;
+      else members.add(member);
+    }
+    const nextCursor = page.response_metadata?.next_cursor?.trim() || '';
+    if (members.size > 200 || (nextCursor && nextCursor === cursor)) throw new Error('Slack audience could not be verified.');
+    cursor = nextCursor;
+  } while (cursor);
+  const emails: string[] = [];
+  // Bound concurrent requests for Slack's rate limits.
+  const ids = [...members];
+  for (let offset = 0; offset < ids.length; offset += 10) {
+    const users = await Promise.all(ids.slice(offset, offset + 10).map((id) => slackWorkspaceUser(team, token, id)));
+    for (const user of users) {
+      if (!user?.is_email_confirmed || typeof user.profile?.email !== 'string') throw new Error('Every Slack participant must have a verified email.');
+      emails.push(user.profile.email);
+    }
+  }
+  if (!botPresent || !emails.length) throw new Error('The Slack channel has no verified participants or the agent is no longer present.');
+  return { emails, title: details.name ? 'Slack · #' + details.name : 'Shared Slack conversation', participantId: undefined };
+}
+
+type SharedDelivery = {
+  WorkspaceID: string; ThreadID: string; AgentID: string; Agent: SlackAgentKey; Installation: string;
+  Conversation: string; MessageID: string; Text: string; Author: string; AgentMessage: boolean;
+  Attempt?: number; Check?: number; Reconcile?: boolean; SentAt?: string;
+};
+
+export async function deliverSharedSlackMessage(input: SharedDelivery) {
+  if (!workerSettings || !/^slack:(?:[CG][A-Z0-9]+:[0-9]+\.[0-9]+|D[A-Z0-9]+:)$/.test(input.Conversation)) return { DeliveryStatus: 'blocked' };
+  await initialize();
+  const { rows: [row] } = await slackDatabase().execute({
+    sql: 'SELECT team_id, bot_user, bot_token FROM cowork_slack_agent_installations WHERE installation_id = ? AND workspace = ? AND agent = ?',
+    args: [input.Installation, input.WorkspaceID, input.Agent],
+  });
+  if (!row) return { DeliveryStatus: 'blocked' };
+  const [, channel, threadTs] = input.Conversation.split(':');
+  const token = decrypt(String(row.bot_token), input.Installation);
+  try {
+    const { emails, participantId } = await sharedSlackAudience(String(row.team_id), token, channel, String(row.bot_user));
+    const actor: ChannelActor = {
+      WorkspaceID: input.WorkspaceID, Channel: 'slack', Agent: input.Agent, AgentInstance: input.AgentID,
+      Installation: input.Installation, Conversation: input.Conversation, SenderID: String(row.bot_user), Author: input.Author,
+    };
+    if (!(await sharedSlackOperation(actor, 'delivery', { ID: input.MessageID, Audience: emails, ParticipantID: participantId, Attempt: input.Attempt ?? 0, Check: input.Check ?? 0, Reconcile: Boolean(input.Reconcile) })).authorized) {
+      return { DeliveryStatus: 'blocked' };
+    }
+  } catch (error) {
+    if (error instanceof SlackRateLimit && !input.Reconcile) return { DeliveryStatus: 'retryable_failure', DeliveryRetrySeconds: error.retrySeconds };
+    return { DeliveryStatus: input.Reconcile ? 'unknown' : 'blocked' };
+  }
+  const deliveryRef = createHash('sha256').update(input.Installation + '\0' + input.Conversation + '\0' + input.MessageID).digest('hex');
+  if (input.Reconcile) {
+    // A missing message is not evidence that Slack never accepted a send.
+    try {
+      const matches = new Set<string>();
+      let cursor = '';
+      const oldest = input.SentAt && Number.isFinite(Date.parse(input.SentAt)) ? String(Math.max(0, Date.parse(input.SentAt) / 1000 - 60)) : '';
+      for (let page = 0; page < 3; page++) {
+        const history = await slackApi<{ messages?: { ts?: string; user?: string; metadata?: { event_type?: string; event_payload?: { delivery_ref?: string } } }[];
+          response_metadata?: { next_cursor?: string }; has_more?: boolean }>(threadTs ? 'conversations.replies' : 'conversations.history', {
+          channel, ...(threadTs && { ts: threadTs }), ...(oldest && { oldest }), limit: '15', include_all_metadata: 'true', ...(cursor && { cursor }),
+        }, token);
+        if (!history.ok || !Array.isArray(history.messages)) break;
+        for (const message of history.messages) {
+          if (message.user === String(row.bot_user) && message.ts && message.metadata?.event_type === 'cowork_delivery' &&
+            message.metadata.event_payload?.delivery_ref === deliveryRef) matches.add(message.ts);
+        }
+        const next = history.response_metadata?.next_cursor?.trim() || '';
+        if (!next || next === cursor) break;
+        cursor = next;
+      }
+      if (matches.size === 1) return { DeliveryStatus: 'confirmed', SlackMessageID: [...matches][0] };
+      return { DeliveryStatus: 'unknown', DeliveryMatches: matches.size };
+    } catch { return { DeliveryStatus: 'unknown' }; }
+  }
+  const link = workerSettings.origin + '/conversations/' + input.ThreadID;
+  const label = input.Author.replace(/[\r\n]/g, ' ').slice(0, 160);
+  const content = input.Text.length > 3600 ? input.Text.slice(0, 3600) + '\n… Continue in Cowork: ' + link : input.Text;
+  const text = label + (input.AgentMessage ? ': ' : ' (Cowork): ') + content +
+    (input.AgentMessage && content.includes('Review the') ? '\nReview in Cowork: ' + link : '');
+  try {
+    const posted = await slackApi<{ ts?: string }>('chat.postMessage', {
+      channel, ...(threadTs && { thread_ts: threadTs }), text, metadata: JSON.stringify({ event_type: 'cowork_delivery', event_payload: { delivery_ref: deliveryRef } }), mrkdwn: 'false', parse: 'none', link_names: '0', unfurl_links: 'false', unfurl_media: 'false',
+    }, token);
+    if (posted.ok && posted.ts) return { DeliveryStatus: 'confirmed', SlackMessageID: posted.ts };
+    if (posted.error === 'ratelimited') return { DeliveryStatus: 'retryable_failure', DeliveryRetrySeconds: 60 };
+    if (posted.error && ['not_in_channel', 'channel_not_found', 'is_archived', 'invalid_auth', 'token_revoked', 'missing_scope'].includes(posted.error)) return { DeliveryStatus: 'failed' };
+    return { DeliveryStatus: 'unknown' };
+  } catch (error) {
+    if (error instanceof SlackRateLimit) return { DeliveryStatus: 'retryable_failure', DeliveryRetrySeconds: error.retrySeconds };
+    return { DeliveryStatus: 'unknown' };
+  }
 }
 
 export async function scheduledSlackDelivery({ Agent, Installation, WorkspaceID, SenderID, Conversation }:
@@ -967,7 +1153,7 @@ async function handleSlackMessage(
     SenderID: message.author.userId, Author: message.author.fullName || message.author.userName,
   };
   const { channel, threadTs } = adapter.decodeThreadId(thread.id);
-  const raw = message.raw as { thread_ts?: string };
+  const raw = message.raw as { thread_ts?: string; text?: string };
   const followUp = Boolean(threadTs && raw?.thread_ts === threadTs && await thread.isSubscribed());
   const passive = Boolean(agentId && !mention && !message.isMention && !thread.isDM && !followUp);
   if (agentId.startsWith('agent:')) actor.AgentInstance = agentId.slice('agent:'.length);
@@ -982,6 +1168,44 @@ async function handleSlackMessage(
     if (agentId) {
       if (agentInstance === undefined) return;
       actor.AgentInstance = agentInstance;
+    }
+    if (agentId.startsWith('agent:') && ((/^[CG][A-Z0-9]+$/.test(channel) && threadTs) || /^D[A-Z0-9]+$/.test(channel))) {
+      const direct = /^D[A-Z0-9]+$/.test(channel);
+      if (direct) actor.Conversation = 'slack:' + channel + ':';
+      const command = (raw?.text ?? message.text).replace(/^<@[A-Z0-9_]+>\s*/i, '').replace(/^@[A-Z0-9_]+\s+/i, '').trim();
+      const link = /^link this conversation to cowork(?:\s+([a-f0-9]{48}))?[.!]?$/i.exec(command);
+      const linkRequested = Boolean(link);
+      let state: string | undefined;
+      try {
+        state = (await sharedSlackOperation(actor, 'status')).State;
+      } catch {
+        // A linked conversation must never fall back to the legacy agent path
+        // when its canonical conversation service cannot be reached.
+        return;
+      }
+      if (linkRequested || state) {
+        if (!linkRequested && state !== 'active') return;
+        try {
+          if (!user?.is_email_confirmed || !user.profile?.email) throw new Error('Slack identity unavailable.');
+          actor.VerifiedSlackEmail = user.profile.email;
+          const audience = await sharedSlackAudience(team, token, channel, event.botUser);
+          if (!await installationActive()) return;
+          const result = await sharedSlackOperation(actor, linkRequested ? 'link' : 'message', {
+            ID: message.id, Text: linkRequested ? '' : message.text.slice(0, 4000), At: message.metadata.dateSent.toISOString(),
+            ...(link?.[1] && { LinkCode: link[1].toLowerCase() }),
+            TimeZone: slackTimeZone(user.tz), Title: audience.title, Audience: audience.emails, ParticipantID: audience.participantId,
+          });
+          await thread.subscribe();
+          if (linkRequested && result.ThreadID) {
+            const link = workerSettings?.origin + '/conversations/' + result.ThreadID;
+            await thread.post(result.State === 'active' ? 'This conversation is already linked: ' + link :
+              (direct ? 'Confirm your private conversation in Cowork here: ' : 'A Cowork administrator can confirm this shared conversation here: ') + link);
+          }
+        } catch {
+          if (linkRequested || !passive) await thread.post(direct ? 'Cowork could not verify this private conversation. Use a one-to-one DM and a verified Cowork member account.' : 'Cowork could not verify sharing for this thread. Use an internal private Slack channel whose participants have verified Cowork accounts.');
+        }
+        return;
+      }
     }
     // Slack Connect and external guests cannot use the linked workspace's tools.
     if (!user) {

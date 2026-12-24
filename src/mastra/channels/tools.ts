@@ -12,10 +12,12 @@ import { updateAgentMemory } from '../agent-memory.ts';
 import { bindDrive } from '../tools/drive.ts';
 import { bindDockerSandbox } from '../docker-workspace.ts';
 import { agentConnection, type AgentConnectionContext } from '../tools/agent-connection.ts';
+import { socialTools } from '../tools/social.ts';
 import { workspaceRepositoryTools } from '../tools/repository-inventory.ts';
 import type { GitTokens } from '../tools/repositories.ts';
 import { gmailDigestScheduleInstructions, gmailDigestScheduleUnavailable, scheduleGmailDigest, type WorkspaceFindTasks, type WorkspaceWrite } from '../tools/workspace.ts';
 import { scheduledActionInstructions } from '../tools/scheduled-actions.ts';
+import { bindScheduledTaskPlanning } from '../workflows/background-task.ts';
 import { channelReplyGuidance, normalizeChannelReply } from './format.ts';
 import { telegramBridgeSecret } from './telegram-auth.ts';
 import { previewLink, taskPreviewUrl } from '../task-preview.ts';
@@ -40,6 +42,7 @@ export type ChannelActor = {
 
 export type ChannelMessage = { Author: string; Text: string; SenderID?: string; Agent?: boolean; At?: string; SlackMessage?: string };
 type ToolContext = AgentConnectionContext & {
+  SocialGrant?: string;
   Role: string;
   AgentName?: string;
   GitTokens?: GitTokens;
@@ -62,14 +65,15 @@ type TaskResult = {
 };
 
 type ApprovalOperation = 'approval/request' | 'approval/prompt' | 'approval/claim' | 'approval/finish';
-function bridge(actor: ChannelActor, operation: 'available' | 'context' | 'slack-message' | 'memory' | 'task/find' | 'schedule/authorize' | ApprovalOperation | Parameters<WorkspaceWrite>[0], Data?: Record<string, unknown>) {
+type SharedSlackOperation = 'shared-slack/status' | 'shared-slack/link' | 'shared-slack/message' | 'shared-slack/delivery';
+function bridge(actor: ChannelActor, operation: 'available' | 'context' | 'slack-message' | 'memory' | 'task/find' | 'schedule/authorize' | SharedSlackOperation | ApprovalOperation | Parameters<WorkspaceWrite>[0], Data?: Record<string, unknown>) {
   const key = process.env.MASTRA_ENCRYPTION_KEY?.trim() ?? '';
   const secret = actor.Channel === 'slack'
     ? createHash('sha256').update('cowork-slack-tools\0').update(key).digest('hex')
     : telegramBridgeSecret();
   if (!secret) throw new Error('Channel tool bridge unavailable.');
   const { VerifiedSlackEmail, ...participant } = actor;
-  const verifyGmailOwner = operation.startsWith('approval/') || operation === 'context' || operation === 'memory' || operation === 'task/find' || operation === 'task/schedule/update' || (operation === 'task/schedule' && Boolean(Data?.GmailConnectionID));
+  const verifyGmailOwner = operation.startsWith('shared-slack/') || operation.startsWith('approval/') || operation === 'context' || operation === 'memory' || operation === 'task/find' || operation === 'task/schedule/update' || (operation === 'task/schedule' && Boolean(Data?.GmailConnectionID));
   return fetch('http://127.0.0.1:4000/internal/channel-tools/' + operation, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
@@ -77,6 +81,12 @@ function bridge(actor: ChannelActor, operation: 'available' | 'context' | 'slack
     signal: AbortSignal.timeout(operation === 'task' ? 170_000 :
       operation === 'task/schedule' || operation === 'task/schedule/update' || operation === 'task/update' || operation === 'schedule/authorize' ? 15_000 : 5000),
   });
+}
+
+export async function sharedSlackOperation(actor: ChannelActor, operation: 'status' | 'link' | 'message' | 'delivery', data?: Record<string, unknown>) {
+  const response = await bridge(actor, ('shared-slack/' + operation) as SharedSlackOperation, data);
+  if (!response.ok) throw new Error('Cowork could not authorize this shared Slack conversation.');
+  return response.json() as Promise<{ State?: string; ThreadID?: string; authorized?: boolean; Duplicate?: boolean }>;
 }
 
 export async function channelAgentInstance(actor: ChannelActor) {
@@ -257,6 +267,13 @@ export async function respondFromChannel(
 
   const name = context.AgentName || channelAgents[actor.Agent as ChannelAgent]?.name || 'Cowork';
   const agent = mastra.getAgent(workspaceAgentRole(context.Role));
+  // Channel turns can have a private Slack Drive grant. Channel background tasks cannot reuse it.
+  bindScheduledTaskPlanning(requestContext, agent, { hasDrive: false, grants: context.ToolGrants, participantRequest: latest.Text });
+  let scheduledTaskFeedback = false;
+  requestContext.setRaw('scheduledTaskFeedback', (message: string) => {
+    confirmations.push(message);
+    scheduledTaskFeedback = true;
+  });
   const participantId = actor.Channel === 'telegram' ? `telegram:${actor.SenderID}` : actor.SenderID;
   const input = participantMessage(latest.Text, { id: participantId, name: actor.Author, channel: actor.Channel });
   const memory = sharedChannelMemory(actor);
@@ -280,16 +297,17 @@ export async function respondFromChannel(
         ? 'Use list_connections to check whether an account with Gmail read access is enabled for this agent. Report the actual access issue if shown.'
         : 'The workspace owner can schedule a private Gmail digest in Cowork web chat.'));
     repositories = workspaceRepositoryTools(connection, context.GitTokens);
-    const toolsets = { ...tools, repositories: repositories.tools,
+    const toolsets = { ...tools, ...socialTools(context.SocialGrant), repositories: repositories.tools,
       ...(gmailScheduleAvailable && { privateSchedules: { scheduleGmailDigest } }),
       ...(personalMemory && { personalMemory: { updateAgentMemory: updateAgentMemory((items) => { updatedMemory = items; }) } }),
     };
     const privateInstructions = [
+      context.SocialGrant && 'For social media data, call list_social_accounts to identify granted accounts and capabilities before using list_social_posts, get_social_account_metrics or get_social_post_metrics. Use the actual observed results and coverage.',
       context.DriveGrant && 'Use the Workspace Drive tools for the member’s requests to find, read, or edit Drive files.',
       personalMemory && 'Use updateAgentMemory for durable personal preferences and explicit requests to remember, correct, or forget private information.',
     ].filter(Boolean).join(' ');
     if (!await installationActive()) return;
-    const options = { requestContext, maxSteps: 5, memory,
+    const options = { requestContext, maxSteps: 8, memory,
       system: `${system} ${gmailInstructions} ${privateInstructions} ${channelReplyGuidance} Working memory is shared by this conversation’s participants. Save only shared project facts and decisions. Keep private memory and connected tool results out of shared working memory.`,
       toolsets, context: conversationContext(messages.slice(0, -1)),
       requireToolApproval: requireToolApproval(resume?.Declined ? context.ToolGrants?.filter(({ Tool }) => Tool !== resume.Tool) : context.ToolGrants),
@@ -329,7 +347,7 @@ export async function respondFromChannel(
       confirmations.push(result?.ok ? 'Agent memory updated.' : 'Cowork could not confirm the memory update. Check your saved memory before retrying.');
     }
     const approvalCard = approval && await requestChannelApproval(actor, approval, displayZone);
-    return { Reply: [taskCreationConfirmed ? '' : normalizeChannelReply(reply), confirmations.join('\n')].filter(Boolean).join('\n\n'),
+    return { Reply: [taskCreationConfirmed || scheduledTaskFeedback ? '' : normalizeChannelReply(reply), confirmations.join('\n')].filter(Boolean).join('\n\n'),
       ...(approvalCard && { ApprovalCard: approvalCard }) };
   } catch (error) {
     if (confirmations.length) return { Reply: confirmations.join('\n') };

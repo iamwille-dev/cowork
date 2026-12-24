@@ -28,13 +28,29 @@ type Account struct {
 	SessionMFA                                 bool   `json:"-"`
 }
 type Message struct {
-	Author, Text    string
-	At              time.Time
-	Agent           bool     `json:",omitempty"`
-	SenderID        string   `json:",omitempty"`
-	TelegramMessage string   `json:",omitempty"`
-	SlackMessage    string   `json:",omitempty"`
-	ApprovalIDs     []string `json:",omitempty"`
+	Author, Text         string
+	At                   time.Time
+	Agent                bool       `json:",omitempty"`
+	SenderID             string     `json:",omitempty"`
+	TelegramMessage      string     `json:",omitempty"`
+	SlackMessage         string     `json:",omitempty"`
+	ApprovalIDs          []string   `json:",omitempty"`
+	ID                   string     `json:",omitempty"`
+	Origin               string     `json:",omitempty"`
+	ClientMessageID      string     `json:",omitempty"`
+	ReplyTo              string     `json:",omitempty"`
+	TurnState            string     `json:",omitempty"`
+	TurnStarted          *time.Time `json:",omitempty"`
+	TimeZone             string     `json:",omitempty"`
+	SlackDelivery        string     `json:",omitempty"`
+	DeliveryBindingID    string     `json:",omitempty"`
+	DeliveryStarted      *time.Time `json:",omitempty"`
+	DeliveryNext         *time.Time `json:",omitempty"`
+	DeliveryCheckStarted *time.Time `json:",omitempty"`
+	DeliveryAttempts     int        `json:",omitempty"`
+	DeliveryRetrySafe    bool       `json:",omitempty"`
+	DeliveryChecks       int        `json:",omitempty"`
+	Sequence             int        `json:",omitempty"`
 }
 type Artifact struct{ Name, URL string }
 type TaskNote struct {
@@ -47,6 +63,7 @@ type Thread struct {
 	Messages          []Message
 	AgentID           string       `json:",omitempty"`
 	TelegramTopic     string       `json:",omitempty"`
+	PrivateMemberID   string       `json:",omitempty"`
 	Slack             *slackThread `json:",omitempty"`
 }
 type Task struct {
@@ -59,6 +76,8 @@ type Task struct {
 	PrivateMemberID                                     string `json:",omitempty"`
 	GmailConnectionID                                   string `json:",omitempty"`
 	UI                                                  bool
+	Background                                          bool `json:",omitempty"`
+	RunMayWrite                                         bool `json:",omitempty"`
 	Steps                                               []string
 	Artifacts                                           []Artifact
 	Notes                                               []TaskNote  `json:",omitempty"`
@@ -78,6 +97,7 @@ type Reminder struct {
 	ID, Text, Author string
 	Due              time.Time
 	Done             bool
+	PrivateMemberID  string `json:",omitempty"`
 }
 type ThreadInvite struct {
 	ID, ThreadID, From, RecipientID string
@@ -92,15 +112,21 @@ type Workspace struct {
 	Tasks                   []Task
 	Reminders               []Reminder
 	Channels                map[string]string
-	AgentConnectionEnabled  bool                              `json:",omitempty"`
-	Agents                  []workspaceAgent                  `json:",omitempty"`
-	AgentMemories           map[string]map[string]agentMemory `json:",omitempty"`
-	RemovedAgentRoles       map[string]bool                   `json:",omitempty"`
-	OnboardingStep          string                            `json:",omitempty"`
-	ActionApprovals         []actionApproval                  `json:",omitempty"`
-	ChannelApprovals        []channelApproval                 `json:",omitempty"`
-	ToolGrants              map[string][]toolGrant            `json:",omitempty"`
-	ScheduleFires           map[string]int64                  `json:",omitempty"`
+	AgentConnectionEnabled  bool                               `json:",omitempty"`
+	Agents                  []workspaceAgent                   `json:",omitempty"`
+	AgentMemories           map[string]map[string]agentMemory  `json:",omitempty"`
+	RemovedAgentRoles       map[string]bool                    `json:",omitempty"`
+	OnboardingStep          string                             `json:",omitempty"`
+	ActionApprovals         []actionApproval                   `json:",omitempty"`
+	ChannelApprovals        []channelApproval                  `json:",omitempty"`
+	ToolGrants              map[string][]toolGrant             `json:",omitempty"`
+	ScheduleFires           map[string]int64                   `json:",omitempty"`
+	SocialConnections       []socialConnection                 `json:",omitempty"`
+	SocialConnectionIntents map[string]socialConnectionIntent  `json:",omitempty"`
+	SlackLinkIntents        map[string]slackLinkIntent         `json:",omitempty"`
+	SafetyIncidents         map[string]safetyIncident          `json:",omitempty"`
+	SlackInstallations      map[string]slackInstallationRecord `json:",omitempty"`
+	SlackIdentities         map[string]slackIdentityRecord     `json:",omitempty"`
 }
 
 var roles = map[string]bool{"Developer": true, "Product Manager": true, "Sales Lead": true, "Social Media": true}
@@ -144,6 +170,32 @@ func view(w http.ResponseWriter, d *database, a Account) {
 	space.ChannelApprovals = nil
 	space.ToolGrants = nil
 	space.ScheduleFires = nil
+	space.SocialConnections = nil
+	space.SocialConnectionIntents = nil
+	space.SlackLinkIntents = nil
+	space.SafetyIncidents = nil
+	space.SlackInstallations = nil
+	space.SlackIdentities = nil
+	threads := make([]Thread, 0, len(space.Threads))
+	for _, thread := range space.Threads {
+		if !space.threadVisibleTo(thread.ID, a.ID) {
+			continue
+		}
+		if thread.Slack != nil {
+			binding := *thread.Slack
+			binding.PrivateSlackUser = ""
+			thread.Slack = &binding
+		}
+		threads = append(threads, thread)
+	}
+	space.Threads = threads
+	reminders := make([]Reminder, 0, len(space.Reminders))
+	for _, reminder := range space.Reminders {
+		if reminder.PrivateMemberID == "" || reminder.PrivateMemberID == a.ID {
+			reminders = append(reminders, reminder)
+		}
+	}
+	space.Reminders = reminders
 	if space.Tasks != nil {
 		tasks := make([]Task, 0, len(space.Tasks))
 		for _, task := range space.Tasks {
@@ -159,7 +211,7 @@ func view(w http.ResponseWriter, d *database, a Account) {
 	directory := []memberInfo{}
 	invitations := []ThreadInvite{}
 	for _, invite := range space.Invitations {
-		if invite.RecipientID == a.ID {
+		if invite.RecipientID == a.ID && space.threadVisibleTo(invite.ThreadID, a.ID) {
 			invitations = append(invitations, invite)
 		}
 	}
@@ -220,6 +272,7 @@ func authenticate(w http.ResponseWriter, r *http.Request, d *database, action st
 			d.Workspaces[account.Workspace] = &Workspace{ID: account.Workspace, Role: input.Role, Owner: account.ID, Channels: map[string]string{}}
 		}
 		d.Accounts[email] = account
+		trackSignup(d, account, input.Invite != "", "password")
 	} else if len(input.Password) > 128 || !exists || subtle.ConstantTimeCompare([]byte(account.Password), []byte(digest(input.Password, account.Salt))) != 1 {
 		fail(w, 401, "Email or password is incorrect.")
 		return
@@ -237,42 +290,53 @@ func authenticate(w http.ResponseWriter, r *http.Request, d *database, action st
 }
 
 type workerRequest struct {
-	Approval                 *approvalAction     `json:",omitempty"`
-	Resume                   *toolApprovalResume `json:",omitempty"`
-	ToolGrants               []toolGrant         `json:",omitempty"`
-	ChannelActor             *channelActor       `json:",omitempty"`
-	GitTokens                map[string]string   `json:",omitempty"`
-	Guest                    bool                `json:",omitempty"`
-	AgentConnectionWorkspace string              `json:",omitempty"`
-	AgentConnectionKey       string              `json:",omitempty"`
-	AgentConnectionIDs       *[]string           `json:",omitempty"`
-	AgentConnectionPaused    bool                `json:",omitempty"`
-	ScheduleSession          string              `json:",omitempty"`
-	CanScheduleGmailDigest   bool                `json:",omitempty"`
-	GmailDigestBlocker       string              `json:",omitempty"`
-	UseWorkspaceMemory       bool                `json:",omitempty"`
-	DriveGrant               string              `json:",omitempty"`
-	WorkspaceID              string              `json:",omitempty"`
-	ThreadID                 string              `json:",omitempty"`
-	Task                     Task
-	Role                     string
-	AgentName                string   `json:",omitempty"`
-	AgentMemory              []string `json:",omitempty"`
-	TimeZone                 string
-	Messages                 []Message
+	TelemetryRunID, TelemetryAgentID, TelemetryChannel string               `json:",omitempty"`
+	TelemetryStarted                                   *time.Time           `json:",omitempty"`
+	Approval                                           *approvalAction      `json:",omitempty"`
+	Resume                                             *toolApprovalResume  `json:",omitempty"`
+	ToolGrants                                         []toolGrant          `json:",omitempty"`
+	ChannelActor                                       *channelActor        `json:",omitempty"`
+	GitTokens                                          map[string]string    `json:",omitempty"`
+	Guest                                              bool                 `json:",omitempty"`
+	AgentConnectionWorkspace                           string               `json:",omitempty"`
+	AgentConnectionKey                                 string               `json:",omitempty"`
+	AgentConnectionIDs                                 *[]string            `json:",omitempty"`
+	AgentConnectionPaused                              bool                 `json:",omitempty"`
+	SocialGrant                                        string               `json:",omitempty"`
+	PrivateConversation                                bool                 `json:",omitempty"`
+	SharedConversation                                 bool                 `json:",omitempty"`
+	SlackDelivery                                      *sharedSlackDelivery `json:",omitempty"`
+	ScheduleSession                                    string               `json:",omitempty"`
+	CanScheduleGmailDigest                             bool                 `json:",omitempty"`
+	GmailDigestBlocker                                 string               `json:",omitempty"`
+	UseWorkspaceMemory                                 bool                 `json:",omitempty"`
+	DriveGrant                                         string               `json:",omitempty"`
+	WorkspaceID                                        string               `json:",omitempty"`
+	ThreadID                                           string               `json:",omitempty"`
+	Task                                               Task
+	Role                                               string
+	AgentName                                          string   `json:",omitempty"`
+	AgentMemory                                        []string `json:",omitempty"`
+	TimeZone                                           string
+	Messages                                           []Message
 }
 type workerResponse struct {
-	ApprovalRequests []approvalAction
-	ApprovalCard     *channelApprovalCard
-	IssueNumber      int
-	Reply            string
-	Note             string
-	AgentMemory      *[]string
-	Steps            []string
-	Artifacts        []Artifact
-	Error            string
-	ScopeAllowed     bool
-	ScopeUnavailable bool
+	Telemetry            *workerTelemetry `json:",omitempty"`
+	ApprovalRequests     []approvalAction
+	ApprovalCard         *channelApprovalCard
+	IssueNumber          int
+	Reply                string
+	Note                 string
+	AgentMemory          *[]string
+	Steps                []string
+	Artifacts            []Artifact
+	Error                string
+	ScopeAllowed         bool
+	ScopeUnavailable     bool
+	DeliveryStatus       string
+	SlackMessageID       string
+	DeliveryRetrySeconds int
+	DeliveryMatches      int
 }
 
 var workerClient = &http.Client{Timeout: 90 * time.Second}
@@ -405,11 +469,30 @@ func API(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !ok && !clerkEnabled() {
+		account, ok = workerAccount(r, d, route)
+	}
 	if !ok {
 		fail(w, 401, "Sign in to continue.")
 		return
 	}
 	space := d.Workspaces[account.Workspace]
+	if action, ok := strings.CutPrefix(route, "social/"); ok {
+		socialAPI(w, r, d, account, space, action)
+		return
+	}
+	if route == "thread/slack/share" {
+		shareSlackThread(w, r, d, account, space)
+		return
+	}
+	if route == "thread/slack/reconcile" {
+		reconcileSlackThread(w, r, d, account, space)
+		return
+	}
+	if route == "thread/slack/link-code" {
+		createSlackLinkCode(w, r, d, account, space)
+		return
+	}
 	switch route {
 	case "team/invite", "team/invite/revoke", "team/invite/sent", "team/role":
 		teamAPI(w, r, d, account, space, route)
@@ -525,6 +608,7 @@ func API(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Text, ID, Channel, Destination, ThreadID, MemberID, Email, AgentID string
 		Due                                                                time.Time
+		Private                                                            bool
 	}
 	if !decode(w, r, &input) {
 		return
@@ -537,7 +621,7 @@ func API(w http.ResponseWriter, r *http.Request) {
 		makeGuestInvite(w, d, space, account.ID, input.ThreadID, input.Email)
 		return
 	case "thread/invite":
-		if threadMessages(space, input.ThreadID) == nil {
+		if !space.threadVisibleTo(input.ThreadID, account.ID) || space.privateThreadOwner(input.ThreadID) != "" {
 			fail(w, 404, "Conversation not found.")
 			return
 		}
@@ -586,18 +670,31 @@ func API(w http.ResponseWriter, r *http.Request) {
 		if title == "" {
 			title = "Chat with " + agent.Name
 		}
-		space.Threads = append(space.Threads, Thread{ID: key(), Title: title, Author: account.Name, CreatedAt: time.Now(), AgentID: agent.ID})
+		thread := Thread{ID: key(), Title: title, Author: account.Name, CreatedAt: time.Now(), AgentID: agent.ID}
+		if input.Private {
+			thread.PrivateMemberID = account.ID
+		}
+		space.Threads = append(space.Threads, thread)
+		d.trackUser("conversation_created", thread.ID, space, account, agent.ID, thread.ID, "web", thread.ID,
+			map[string]any{"audience_type": conversationAudience(&thread), "origin_channel": "web", "creation_type": "new"})
 	case "reminder":
 		if strings.TrimSpace(input.Text) == "" || input.Due.IsZero() {
 			fail(w, 400, "Enter a reminder and a due time.")
 			return
 		}
+		if !space.threadVisibleTo(input.ThreadID, account.ID) {
+			fail(w, 404, "Conversation not found.")
+			return
+		}
 		reminder := appendReminder(space, input.Text, account.Name, input.Due)
+		if owner := space.privateThreadOwner(input.ThreadID); owner != "" {
+			space.Reminders[len(space.Reminders)-1].PrivateMemberID = owner
+		}
 		w.Header().Set("X-Cowork-Record-Id", reminder.ID)
 	case "reminder/done":
 		found := false
 		for i := range space.Reminders {
-			if space.Reminders[i].ID == input.ID {
+			if space.Reminders[i].ID == input.ID && (space.Reminders[i].PrivateMemberID == "" || space.Reminders[i].PrivateMemberID == account.ID) {
 				space.Reminders[i].Done = true
 				found = true
 				break
@@ -632,7 +729,7 @@ func API(w http.ResponseWriter, r *http.Request) {
 }
 
 func appendReminder(space *Workspace, text, author string, due time.Time) Reminder {
-	reminder := Reminder{key(), strings.TrimSpace(text), author, due, false}
+	reminder := Reminder{ID: key(), Text: strings.TrimSpace(text), Author: author, Due: due}
 	space.Reminders = append(space.Reminders, reminder)
 	return reminder
 }
@@ -652,18 +749,22 @@ func threadMessages(space *Workspace, id string) *[]Message {
 
 func runAgent(w http.ResponseWriter, r *http.Request, d *database, a Account, space *Workspace) {
 	var input struct {
-		Text, TimeZone, ThreadID string
+		Text, TimeZone, ThreadID, MessageID string
 	}
 	if !decode(w, r, &input) {
 		return
 	}
 	messages := threadMessages(space, input.ThreadID)
-	if messages == nil {
+	if messages == nil || !space.threadVisibleTo(input.ThreadID, a.ID) {
 		fail(w, 404, "Conversation not found.")
 		return
 	}
 	if space.threadHasRemovedAgent(input.ThreadID) {
 		fail(w, http.StatusConflict, "The agent for this conversation was removed. Start a new conversation to continue.")
+		return
+	}
+	if thread := sharedSlackThread(space, input.ThreadID); thread != nil {
+		acceptWebSharedTurn(w, r, d, space, a, thread, input.Text, input.TimeZone, input.MessageID)
 		return
 	}
 	if telegramThread(space, input.ThreadID) || slackLinked(space, input.ThreadID) {
@@ -685,7 +786,34 @@ func runAgent(w http.ResponseWriter, r *http.Request, d *database, a Account, sp
 		fail(w, 500, err.Error())
 		return
 	}
-	*messages = append(*messages, Message{Author: a.Name, Text: input.Text, At: time.Now(), SenderID: a.ID})
+	now := time.Now()
+	message := Message{ID: key(), Author: a.Name, Text: input.Text, At: now, SenderID: a.ID,
+		Origin: "web", ClientMessageID: input.MessageID, Sequence: nextMessageSequence(*messages), TurnState: "running", TurnStarted: &now}
+	if len(input.MessageID) > 128 {
+		fail(w, 400, "Invalid message ID.")
+		return
+	}
+	thread := namedThread(space, input.ThreadID)
+	for _, existing := range *messages {
+		if input.MessageID != "" && existing.Origin == "web" && existing.ClientMessageID == input.MessageID && existing.SenderID == a.ID {
+			if thread != nil {
+				trackSharedAcceptance(d, space, thread, a, existing.ID, "web", false)
+				if saveTracking(d) != nil {
+					fail(w, 500, "Could not record message replay.")
+					return
+				}
+			}
+			view(w, d, a)
+			return
+		}
+	}
+	*messages = append(*messages, message)
+	if thread != nil {
+		trackSharedAcceptance(d, space, thread, a, message.ID, "web", true)
+		trackSharedTurnClaimed(d, space, thread, &message)
+	}
+	startTrackedRun(d, space, &request, agent, message.ID, "chat", "web", now)
+	request.SocialGrant = correlateSocialGrant(request.SocialGrant, message.ID)
 	request.Messages = (*messages)[max(0, len(*messages)-24):]
 
 	if !saveTaskChange(w, d, "Could not save request.") {
@@ -704,18 +832,55 @@ func runAgent(w http.ResponseWriter, r *http.Request, d *database, a Account, sp
 		return
 	}
 	space = latest.Workspaces[a.Workspace]
-	if err == nil {
-		if request.UseWorkspaceMemory && hasActiveGuestGrant(latest, space.ID, input.ThreadID) {
-			fail(w, 409, "Message saved. Guest access changed while the agent was replying.")
-			return
-		}
-		if !recordWebReply(space, a, agent, request, memoryRevision, result) {
+	if space == nil {
+		fail(w, 404, "Workspace not found.")
+		return
+	}
+	currentMessages := threadMessages(space, input.ThreadID)
+	if currentMessages == nil || !space.threadVisibleTo(input.ThreadID, a.ID) {
+		fail(w, 404, "Conversation not found.")
+		return
+	}
+	guestChanged := request.UseWorkspaceMemory && hasActiveGuestGrant(latest, space.ID, input.ThreadID)
+	status, code, replyID := "succeeded", "", ""
+	if guestChanged {
+		status, code = "blocked", "authorization_changed"
+	} else if err != nil || result.Error != "" {
+		status, code = "failed", "worker_failed"
+	}
+	if err == nil && !guestChanged {
+		before := len(*currentMessages)
+		if !recordWebReply(latest, space, a, agent, request, memoryRevision, result) {
 			fail(w, 404, "Conversation not found.")
 			return
 		}
+		if len(*currentMessages) > before {
+			reply := &(*currentMessages)[len(*currentMessages)-1]
+			reply.ID, reply.Origin, reply.ReplyTo = key(), "agent", message.ID
+			replyID = reply.ID
+		}
 	}
+	for i := range *currentMessages {
+		inbound := &(*currentMessages)[i]
+		if inbound.ID != message.ID {
+			continue
+		}
+		inbound.TurnState = "complete"
+		if status != "succeeded" {
+			inbound.TurnState = "failed"
+		}
+		if thread := namedThread(space, input.ThreadID); thread != nil {
+			trackSharedTurnFinished(latest, space, thread, inbound, status, replyID, code)
+		}
+		break
+	}
+	finishTrackedRun(latest, space, request, result, status, code)
 	if save(latest) != nil {
 		fail(w, 500, "Could not save result.")
+		return
+	}
+	if guestChanged {
+		fail(w, 409, "Message saved. Guest access changed while the agent was replying.")
 		return
 	}
 	if err != nil {

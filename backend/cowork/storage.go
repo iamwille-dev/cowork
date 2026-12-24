@@ -25,6 +25,9 @@ type database struct {
 	GitTokens              map[string]map[string]string `json:",omitempty"`
 	TelegramBots           map[string]telegramBot       `json:",omitempty"`
 	revision               int64
+	trackingEvents         []trackingEvent
+	trackingErr            error
+	legacyMetaCutover      *legacyMetaCutover
 }
 
 type postgresStorage struct {
@@ -111,7 +114,7 @@ func initializeStorage(ctx context.Context, db *sql.DB, schema string) error {
 	if err := postgres.EnsureSchema(ctx, tx, schema); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, storageSchema+driveSchema); err != nil {
+	if _, err := tx.ExecContext(ctx, storageSchema+driveSchema+trackingSchema+socialMetricSchema); err != nil {
 		return err
 	}
 	var revision int64
@@ -231,12 +234,17 @@ func save(d *database) error {
 		return err
 	}
 	d.revision++
+	d.trackingEvents = nil
+	d.legacyMetaCutover = nil
 	return nil
 }
 
 var errStaleWorkspace = errors.New("workspace data changed before it could be saved")
 
 func writeRecords(ctx context.Context, tx *sql.Tx, d *database) error {
+	if d.trackingErr != nil {
+		return d.trackingErr
+	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE cowork_storage_revision SET revision = revision + 1
 		WHERE singleton AND revision = $1
@@ -272,5 +280,11 @@ func writeRecords(ctx context.Context, tx *sql.Tx, d *database) error {
 		ON CONFLICT (kind, record_key) DO UPDATE SET payload = excluded.payload
 		WHERE existing.payload IS DISTINCT FROM excluded.payload
 	`, string(raw))
-	return err
+	if err != nil {
+		return err
+	}
+	if err := applyLegacyMetaCutover(ctx, tx, d.legacyMetaCutover); err != nil {
+		return err
+	}
+	return writeTrackingEvents(ctx, tx, d.trackingEvents)
 }

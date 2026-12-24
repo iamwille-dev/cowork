@@ -17,6 +17,7 @@ import { AuthForm, Modal } from './forms';
 import { NewChatMenu } from './new-chat-menu';
 import { Select } from './select';
 import { SharedDrive } from './drive';
+import { SocialAnalytics } from './social-analytics';
 import { ClerkSignIn, useClerkMode } from './clerk-auth';
 import type { AccountMode } from './account-access';
 import { ConnectionActivity } from './managed-connections';
@@ -48,10 +49,10 @@ type WorkspaceData = {
     Tasks?: Task[]; Reminders?: Reminder[]; Channels?: Record<string, string>;
   };
 };
-type View = 'conversations' | 'tasks' | 'reminders' | 'drive' | 'settings' | 'activity';
+type View = 'conversations' | 'tasks' | 'reminders' | 'drive' | 'settings' | 'activity' | 'analytics';
 type ModalName = 'invite' | 'task' | 'reminder' | 'edit-schedule' | 'cancel-schedule';
 
-const titles: Record<View, string> = { conversations: 'Conversations', tasks: 'Tasks', reminders: 'Reminders', drive: 'Shared drive', settings: 'Workspace settings', activity: 'Activity' };
+const titles: Record<View, string> = { conversations: 'Conversations', tasks: 'Tasks', reminders: 'Reminders', drive: 'Shared drive', settings: 'Workspace settings', activity: 'Activity', analytics: 'Social analytics' };
 const descriptions: Record<View, string> = {
   conversations: 'Chat with your agent and keep your team in the loop.',
   tasks: 'See what’s planned, who owns it, and what’s ready for review.',
@@ -59,9 +60,10 @@ const descriptions: Record<View, string> = {
   drive: 'Browse workspace files, folders, and task artifacts.',
   settings: 'Manage your workspace, teammates, and integrations.',
   activity: 'Review operations performed through Agent Connections.',
+  analytics: 'Review available account and post metrics collected by your Social Media coworkers.',
 };
-const shellPages: Record<View, string> = { conversations: 'chat', settings: 'admin', activity: 'admin', tasks: 'tasks', reminders: 'reminders', drive: 'drive' };
-const shellRoutes: Record<string, View> = { chat: 'conversations', admin: 'settings', tasks: 'tasks', reminders: 'reminders', drive: 'drive' };
+const shellPages: Record<View, string> = { conversations: 'chat', settings: 'admin', activity: 'admin', tasks: 'tasks', reminders: 'reminders', drive: 'drive', analytics: 'analytics' };
+const shellRoutes: Record<string, View> = { chat: 'conversations', admin: 'settings', tasks: 'tasks', reminders: 'reminders', drive: 'drive', analytics: 'analytics' };
 const dataOf = (event: FormEvent<HTMLFormElement>) => {
   event.preventDefault();
   return Object.fromEntries(new FormData(event.currentTarget));
@@ -219,6 +221,7 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
   const [busy, setBusy] = useState(false);
   const [inviteMode, setInviteMode] = useState<'email' | 'teammate'>('email');
   const [selectedDay, setSelectedDay] = useState(() => new Date());
+  const [slackLink, setSlackLink] = useState<{ thread: string; code: string; expires: string }>();
   const pending = useRef(false);
   const refreshRequest = useRef<AbortController | null>(null);
   const lastFailure = useRef<typeof refreshProblem>(null);
@@ -342,11 +345,11 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
     ...(state?.directory ?? []).map(({ ID, Name }): TaskAssignee => ({ value: 'member:' + ID, name: Name, kind: 'member' })),
   ];
   const route = (id: string) => router.push(threadRoute(id));
-  function startChat(AgentID: string) {
+  function startChat(AgentID: string, isPrivate = false) {
     if (pending.current || openingChat) return;
     startChatTransition(async () => {
       await run(async () => {
-        const { workspace } = await write('thread', { AgentID });
+        const { workspace } = await write('thread', { AgentID, Private: isPrivate });
         const thread = workspace.Threads?.at(-1);
         if (!thread) throw new Error('Cowork could not open the new chat.');
         startChatTransition(() => route(thread.ID));
@@ -456,26 +459,49 @@ function WorkspaceContent({ view, threadId, initialMode, invitation, clerkSignOu
         submit={(mode, data) => void run(async () => { await write(mode, data); if (invitation) finishJoining(); })} />}
       {state && workspace && <section id="workspace">
         <header className="workspace-header">
-          <div><h1>{current?.Title || titles[view]}</h1>{threadId === undefined && !settingsRestricted && <p className="workspace-page-description">{descriptions[view]}</p>}{current && state.members.length > 1 && <span id="chat-members-count">{state.members.length} workspace members</span>}</div>
+          <div><h1>{current?.Title || titles[view]}</h1>{threadId === undefined && !settingsRestricted && <p className="workspace-page-description">{descriptions[view]}</p>}{current && !current.PrivateMemberID && state.members.length > 1 && <span id="chat-members-count">{state.members.length} workspace members</span>}</div>
           <div className="flex flex-wrap justify-end gap-2">
             {view === 'conversations' && threadId === undefined && <NewChatMenu agents={workspaceAgents} busy={busy} opening={openingChat} onChoose={startChat} />}
             {view === 'conversations' && threadId !== undefined && <Button variant="quiet" onClick={() => router.push('/conversations')}>All conversations</Button>}
-            {current && !current.TelegramTopic && !current.Slack && <Button onClick={() => { setInviteMode('email'); setModal('invite'); }}><UserPlusIcon className="size-4" aria-hidden="true" /> Invite people</Button>}
+            {current && !current.PrivateMemberID && !current.TelegramTopic && !current.Slack && <Button onClick={() => { setInviteMode('email'); setModal('invite'); }}><UserPlusIcon className="size-4" aria-hidden="true" /> Invite people</Button>}
+            {(state.admin || current?.PrivateMemberID === state.viewerId) && current?.AgentID && !removedAgent && !current.TelegramTopic && (!current.Slack || current.Slack.SharedState==='unlinked') && <Button variant="quiet" disabled={busy} onClick={() => void run(async () => {
+              const result = await api<{ code: string; expires: string }>('thread/slack/link-code', { ID: current.ID });
+              setSlackLink({ ...result, thread: current.ID });
+            })}>Link Slack</Button>}
+            {(state.admin || current?.PrivateMemberID === state.viewerId) && current?.Slack?.SharedState === 'pending' && <Button variant="quiet" disabled={busy} onClick={() => void run(async () => { await write('thread/slack/share', { ID: current.ID, Enabled: false }); setSlackLink(undefined); })}>Cancel link</Button>}
+            {(state.admin || current?.PrivateMemberID === state.viewerId) && current?.Slack?.SharedState === 'pending' && <Button disabled={busy} onClick={() => void run(async () => { await write('thread/slack/share', { ID: current.ID, Enabled: true }); })}>{current.PrivateMemberID ? 'Confirm private link' : 'Share with workspace'}</Button>}
+            {(state.admin || current?.PrivateMemberID === state.viewerId) && current?.Slack?.SharedState === 'active' && <Button variant="quiet" disabled={busy} onClick={() => void run(async () => { await write('thread/slack/share', { ID: current.ID, Enabled: false }); })}>Unlink Slack</Button>}
+            {(state.admin || current?.PrivateMemberID === state.viewerId) && current?.Slack?.SharedState === 'active' && current.Messages?.some(message=>message.SlackDelivery==='unknown' && (!message.DeliveryBindingID || message.DeliveryBindingID===current.Slack?.BindingID)) && <Button variant="quiet" disabled={busy} onClick={()=>void run(async()=>{await write('thread/slack/reconcile',{ID:current.ID});setNotice('Slack delivery check queued.');})}>Check Slack delivery</Button>}
+            {(state.admin || current?.PrivateMemberID === state.viewerId) && current?.Slack?.SharedState === 'active' && current.Messages?.some(message=>message.DeliveryRetrySafe && ['failed','blocked'].includes(message.SlackDelivery ?? '') && (!message.DeliveryBindingID || message.DeliveryBindingID===current.Slack?.BindingID)) && <Button variant="quiet" disabled={busy} onClick={()=>void run(async()=>{await write('thread/slack/reconcile',{ID:current.ID,RetryFailed:true});setNotice('Safe Slack delivery retries queued.');})}>Retry failed deliveries</Button>}
             {view === 'tasks' && <Button onClick={() => { setNotice(''); setModal('task'); }}><PlusIcon className="size-4" aria-hidden="true" /> New task</Button>}
             {view === 'activity' && state.admin && <Link className={buttonClassName('quiet')} href="/settings?section=agent-connection">
               <ArrowLeftIcon className="size-4" aria-hidden="true" /> Back to settings
             </Link>}
           </div>
         </header>
+        {view === 'analytics' && <SocialAnalytics key={state.viewerId} viewerId={state.viewerId} />}
         {view === 'conversations' && <section id="chat" className="page">
           {current ? <div id="conversation-root">
+            {current.PrivateMemberID && !current.Slack && <p className="text-sm text-[var(--muted)]">Private conversation · Only you can view this chat.</p>}
+            {(!current.Slack || current.Slack.SharedState==='unlinked') && (state.admin || current.PrivateMemberID === state.viewerId) && slackLink?.thread === current.ID && <div className="panel p-4 space-y-2">
+              <p className="font-semibold">Link this conversation to Slack</p>
+              <p className="text-sm">{current.PrivateMemberID ? 'Open a one-to-one Slack DM with' : 'Mention'} {selectedAgent?.Name ?? 'your coworker'} {current.PrivateMemberID ? '' : 'in an internal private Slack thread'} and paste this command. Then confirm the link here.</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="select-all break-all text-sm">link this conversation to Cowork {slackLink.code}</code>
+                <Button variant="quiet" onClick={() => void run(async () => { await navigator.clipboard.writeText('link this conversation to Cowork ' + slackLink.code); setNotice('Link command copied.'); })}>Copy command</Button>
+              </div>
+              <p className="text-xs text-[var(--muted)]">Expires {new Date(slackLink.expires).toLocaleTimeString()}. The same history stays in Cowork and new messages will appear in both places.</p>
+            </div>}
+            {current.Slack?.SharedState === 'pending' && <p role="status" className="panel p-3">{current.PrivateMemberID ? 'Confirm this link to synchronize your private Cowork conversation with your verified Slack DM.' : 'An administrator requested to share this private Slack thread. Confirm only if everyone in the Slack channel may receive future messages and agent replies, which can reference the existing Cowork history.'}</p>}
+            {current.Slack?.SharedState === 'active' && <p className="text-sm text-[var(--muted)]">{current.PrivateMemberID ? 'Private conversation · Synchronized with your Slack DM.' : 'Shared with Slack · Messages are synchronized with the linked private channel.'}</p>}
+            {current.Slack?.SharedState === 'unlinked' && <p className="text-sm text-[var(--muted)]">Slack unlinked · Continue this conversation in Cowork.</p>}
             <Conversation key={current.ID} role={selectedAgent?.Role ?? workspace.Role} agentName={selectedAgent?.Name} viewer={state.name} threadId={current.ID}
-              readOnly={removedAgent || Boolean(current.TelegramTopic || current.Slack)} channel={current.Slack ? 'Slack' : current.TelegramTopic ? 'Telegram' : undefined}
+              readOnly={removedAgent || Boolean(current.TelegramTopic || (current.Slack && !['active', 'unlinked'].includes(current.Slack.SharedState ?? '')))} channel={current.Slack ? 'Slack' : current.TelegramTopic ? 'Telegram' : undefined}
               readOnlyMessage={removedAgent ? 'The agent for this conversation was removed. Start a new conversation to continue.' : undefined}
               messages={current.Messages ?? []} busy={busy} approvals={state.actionApprovals}
               decideApproval={(approval, decision) => writeDecision('approval/decide', { ID: approval.ID, ThreadID: current.ID, Decision: decision })}
               reviewTask={(task, decision, feedback) => writeDecision('task/review', { ID: task.ID, ThreadID: current.ID, Decision: decision, Feedback: feedback })}
-              tasks={tasks.filter((task) => !task.PrivateMemberID && (task.ThreadID ?? '') === current.ID &&
+              tasks={tasks.filter((task) => (!task.PrivateMemberID || task.PrivateMemberID===state.viewerId) && (task.ThreadID ?? '') === current.ID &&
                 (task.Review || task.Status === 'Ready for review' || task.Status === 'Failed' || task.Status === 'Blocked'))}
               send={async (transport) => {
                 await run(transport);
